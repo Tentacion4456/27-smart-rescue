@@ -432,6 +432,70 @@
           </Files>
         </Group>
         <Group>
+          <GroupName>Core</GroupName>
+          <Files>
+            <File>
+              <FileName>safety.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\Core\safety.c</FilePath>
+            </File>
+            <File>
+              <FileName>safety.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\Core\safety.h</FilePath>
+            </File>
+            <File>
+              <FileName>claw_geom.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\Core\claw_geom.c</FilePath>
+            </File>
+            <File>
+              <FileName>claw_geom.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\Core\claw_geom.h</FilePath>
+            </File>
+            <File>
+              <FileName>match_config.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\Core\match_config.h</FilePath>
+            </File>
+          </Files>
+        </Group>
+        <Group>
+          <GroupName>Driver</GroupName>
+          <Files>
+            <File>
+              <FileName>motor.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\Driver\motor.c</FilePath>
+            </File>
+            <File>
+              <FileName>motor.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\Driver\motor.h</FilePath>
+            </File>
+            <File>
+              <FileName>servo.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\Driver\servo.c</FilePath>
+            </File>
+            <File>
+              <FileName>servo.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\Driver\servo.h</FilePath>
+            </File>
+            <File>
+              <FileName>flash.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\Driver\flash.c</FilePath>
+            </File>
+            <File>
+              <FileName>flash.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\Driver\flash.h</FilePath>
+            </File>
+          </Files>
+        </Group>        <Group>
           <GroupName>Startup</GroupName>
           <Files>
             <File>

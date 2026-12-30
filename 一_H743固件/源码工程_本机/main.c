@@ -43,6 +43,12 @@
 #include "stm32h7xx_hal.h"
 #include "Bsp/bsp.h"   /* BSP: clock / GPIO / timers / encoder / SPI2 */
 #include <math.h>
+#include "Core/match_config.h"   /* MATCH_START_POINT / MATCH_TEAM_BLUE */
+#include "Core/safety.h"         /* 安全区 / 禁区判定 */
+#include "Core/claw_geom.h"      /* 爪内多边形几何 + 标定表 */
+#include "Driver/motor.h"        /* Motor_Set / 方向脚 / STBY */
+#include "Driver/servo.h"        /* 软件 PWM 舵机 / 爪子 */
+#include "Driver/flash.h"        /* Flash_ProgramWord */
 
 UART_HandleTypeDef huart3;      /* K230 通信: USART3 = PD8(TX) / PD9(RX) */
 
@@ -105,58 +111,9 @@ static TIM_HandleTypeDef *const enc_htim[4] = {&htim2, &htim3, &htim8, &htim4};
 
 #define DEMO_DUTY       0.20f           /* 原 0.40，现降到一半 */
 
-/* ================= 实车电机位置与安装方向（2026-12-05 确认） =================
- * 轮子实际位置：
- *   B = 左前(FL)   D = 右前(FR)
- *   A = 左后(RL)   C = 右后(RR)
- *
- * 正占空比下：B、D 向前；A、C 向后（电机装反）。
- * 所以逻辑“向前”时：A、C 取反，B、D 保持正。
- */
-#define MOTOR_SIGN_A    (-1.0f)         /* 左后 RL */
-#define MOTOR_SIGN_B    ( 1.0f)         /* 左前 FL */
-#define MOTOR_SIGN_C    (-1.0f)         /* 右后 RR */
-#define MOTOR_SIGN_D    ( 1.0f)         /* 右前 FR */
-
-/* ---------------- 舵机参数（SG92R 360°连续旋转） ---------------- */
-#define SERVO_STOP_US   1500u           /* 1.5ms 停转；停不住可在 1470~1530 微调 */
-
-/* ---------------- 爪子开合（与 SwServo 共用软件 PWM，信号线接 PA4） ----------------
- * 开爪行程长、动作时间长；闭爪行程短、动作时间短
- * 方向：2000us 为开，600us 为合（实车验证后修正）
- */
-#define CLAW_OPEN_US    2000u           /* 开爪 */
-#define CLAW_OPEN_MS    220u            /* 开爪持续时间 */
-#define CLAW_CLOSE_US   600u            /* 闭爪 */
-#define CLAW_CLOSE_MS   610u            /* 闭爪持续时间（原 110ms，加 0.5s 夹紧） */
-#define CLAW_STOP_US    1500u           /* 停转脉宽 */
 
 
-/* ---------------- 电机方向脚 ---------------- */
-#define FL_IN1_PORT  GPIOB
-#define FL_IN1_PIN   GPIO_PIN_0
-#define FL_IN2_PORT  GPIOB
-#define FL_IN2_PIN   GPIO_PIN_1
 
-#define FR_IN1_PORT  GPIOC
-#define FR_IN1_PIN   GPIO_PIN_0
-#define FR_IN2_PORT  GPIOC
-#define FR_IN2_PIN   GPIO_PIN_1
-
-/* C 通道（RL）重新分配：PE0 = 方向1，PE1 = 方向2，PE5 = PWM(TIM15_CH1) */
-#define RL_IN1_PORT  GPIOE
-#define RL_IN1_PIN   GPIO_PIN_0
-#define RL_IN2_PORT  GPIOE
-#define RL_IN2_PIN   GPIO_PIN_1
-
-/* D 通道（RR）改接到原 C 腾出的引脚 */
-#define RR_IN1_PORT  GPIOC
-#define RR_IN1_PIN   GPIO_PIN_4
-#define RR_IN2_PORT  GPIOC
-#define RR_IN2_PIN   GPIO_PIN_5
-
-#define STBY_PORT    GPIOF
-#define STBY_PIN     GPIO_PIN_5
 
 /* BMI088 片选（低电平有效） */
 #define CS_ACC(x)    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12, (x) ? GPIO_PIN_SET : GPIO_PIN_RESET)
@@ -165,78 +122,7 @@ static TIM_HandleTypeDef *const enc_htim[4] = {&htim2, &htim3, &htim8, &htim4};
 static void Encoder_Poll(void);
 static uint8_t BMI088_Init(void);
 static void BMI088_Update(void);
-static void Servo_SetPulse(uint16_t us);
-static void Claw_Open(void);
-static void Claw_Close(void);
 static uint8_t Track_IsIsolated(uint8_t idx, uint8_t n);
-
-static void Motor_SetDir(uint8_t idx, int8_t dir)
-{
-    switch (idx)
-    {
-    case 0:
-        HAL_GPIO_WritePin(FL_IN1_PORT, FL_IN1_PIN, (dir > 0) ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(FL_IN2_PORT, FL_IN2_PIN, (dir < 0) ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        break;
-    case 1:
-        HAL_GPIO_WritePin(FR_IN1_PORT, FR_IN1_PIN, (dir > 0) ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(FR_IN2_PORT, FR_IN2_PIN, (dir < 0) ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        break;
-    case 2:
-        HAL_GPIO_WritePin(RL_IN1_PORT, RL_IN1_PIN, (dir > 0) ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(RL_IN2_PORT, RL_IN2_PIN, (dir < 0) ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        break;
-    default:
-        HAL_GPIO_WritePin(RR_IN1_PORT, RR_IN1_PIN, (dir > 0) ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(RR_IN2_PORT, RR_IN2_PIN, (dir < 0) ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        break;
-    }
-}
-
-static void Motor_Set(uint8_t idx, float duty)
-{
-    uint32_t ch;
-    uint32_t compare;
-    float mag;
-
-    if (duty > 1.0f)
-    {
-        duty = 1.0f;
-    }
-    if (duty < -1.0f)
-    {
-        duty = -1.0f;
-    }
-
-    mag = (duty >= 0.0f) ? duty : -duty;
-
-    if (mag < 0.02f)
-    {
-        Motor_SetDir(idx, 0);
-        compare = 0u;
-    }
-    else
-    {
-        Motor_SetDir(idx, (duty > 0.0f) ? 1 : -1);
-        compare = (uint32_t)(mag * (float)PWM_ARR);
-    }
-
-    switch (idx)
-    {
-    case 0:  ch = TIM_CHANNEL_1; break;     /* PWA = PE9  */
-    case 1:  ch = TIM_CHANNEL_2; break;     /* PWB = PE11 */
-    default: ch = TIM_CHANNEL_3; break;     /* PWD = PE13 */
-    }
-
-    if (idx == 2)
-    {
-        __HAL_TIM_SET_COMPARE(&htim15, TIM_CHANNEL_1, compare);   /* PWC = PE5 */
-    }
-    else
-    {
-        __HAL_TIM_SET_COMPARE(&htim1, ch, compare);
-    }
-}
 
 
 
@@ -390,19 +276,6 @@ static void Gyro_Update(float dt_s)
  *   随后永久停车并张开夹爪。
  */
 
-/* ================= 比赛抽签临时配置（临时改动只改下面两行） =================
- * MATCH_START_POINT：出发点编号 1 / 2 / 3 / 4
- * MATCH_TEAM_BLUE  ：0 = 红方（送回红色安全区左区）
- *                    1 = 蓝方（送回蓝色安全区左区）
- * 坐标系：出发点2 所在角为 (0,0)，+X 指向出发点1，+Y 指向出发点4；
- *   出发点1：(2750,250)，航向 135°
- *   出发点2：(250,250)， 航向 45°
- *   出发点3：(2750,2750)，航向 225°
- *   出发点4：(250,2750)， 航向 315°
- */
-#define MATCH_START_POINT      3
-#define MATCH_TEAM_BLUE        1
-/* ========================================================================== */
 
 #define NAV_FIELD_SIZE_MM     3000.0f
 #define NAV_START_INSET_MM     250.0f
@@ -466,80 +339,6 @@ static void Gyro_Update(float dt_s)
 #define NAV_K_HEAD            0.0060f   /* 航向误差 -> 差动占空比 */
 #define NAV_STEER_MAX         0.10f     /* 行进中的航向纠偏上限 */
 #define NAV_AVOID_MM          150.0f    /* 导航途中遇到蓝色：横向让开距离 */
-
-/* ================= 安全区限制 =================
- * 场地安全区几何（世界坐标 mm）：
- *   红色安全区：x 1200~1800，y 0~400
- *   蓝色安全区：x 1200~1800，y 2600~3000
- * ① 不得进入对方阵营安全区：在 Track_DriveXY 中预测下一周期位置，若将从外侧
- *    进入对方安全区（外扩 SAFE_ZONE_GUARD_MM 的保护带）则直接停车；
- * ② 不得选取安全区内的目标：在 Group_Capture 中把落入红/蓝安全区
- *    （外扩 SAFE_ZONE_TARGET_MARGIN_MM）的目标过滤掉。
- */
-#define SAFE_ZONE_X_MIN             1200.0f
-#define SAFE_ZONE_X_MAX             1800.0f
-#define SAFE_RED_ZONE_Y_MAX          400.0f
-#define SAFE_BLUE_ZONE_Y_MIN        2600.0f
-#define SAFE_ZONE_TARGET_MARGIN_MM    20.0f
-#define SAFE_ZONE_GUARD_MM            30.0f
-
-#if MATCH_TEAM_BLUE
-#define OPP_ZONE_X_MIN   SAFE_ZONE_X_MIN
-#define OPP_ZONE_X_MAX   SAFE_ZONE_X_MAX
-#define OPP_ZONE_Y_MIN   0.0f
-#define OPP_ZONE_Y_MAX   SAFE_RED_ZONE_Y_MAX
-#define OPP_ZONE_CX      1500.0f
-#define OPP_ZONE_CY      200.0f
-#else
-#define OPP_ZONE_X_MIN   SAFE_ZONE_X_MIN
-#define OPP_ZONE_X_MAX   SAFE_ZONE_X_MAX
-#define OPP_ZONE_Y_MIN   SAFE_BLUE_ZONE_Y_MIN
-#define OPP_ZONE_Y_MAX   3000.0f
-#define OPP_ZONE_CX      1500.0f
-#define OPP_ZONE_CY      2800.0f
-#endif
-
-static uint8_t Safe_InRect(float x, float y,
-                           float x0, float x1, float y0, float y1)
-{
-    return ((x >= x0) && (x <= x1) && (y >= y0) && (y <= y1)) ? 1u : 0u;
-}
-
-/* 目标是否位于红/蓝安全区内（带少量余量，防止边界误差） */
-static uint8_t Safe_TargetInSafeZone(float x, float y)
-{
-    float m = SAFE_ZONE_TARGET_MARGIN_MM;
-
-    if ((x >= (SAFE_ZONE_X_MIN - m)) && (x <= (SAFE_ZONE_X_MAX + m)))
-    {
-        if (y <= (SAFE_RED_ZONE_Y_MAX + m))
-        {
-            return 1u;
-        }
-        if (y >= (SAFE_BLUE_ZONE_Y_MIN - m))
-        {
-            return 1u;
-        }
-    }
-    return 0u;
-}
-
-/* 点是否位于对方阵营安全区保护带内 */
-static uint8_t Safe_InOpponentGuard(float x, float y)
-{
-    float g = SAFE_ZONE_GUARD_MM;
-
-    return Safe_InRect(x, y,
-                       OPP_ZONE_X_MIN - g, OPP_ZONE_X_MAX + g,
-                       OPP_ZONE_Y_MIN - g, OPP_ZONE_Y_MAX + g);
-}
-
-static float Safe_OppCenterDist2(float x, float y)
-{
-    float dx = x - OPP_ZONE_CX;
-    float dy = y - OPP_ZONE_CY;
-    return dx * dx + dy * dy;
-}
 
 #define TRACK_RED_LEFT_CLS    6u        /* 类别 6 = red_safe_zone_left */
 
@@ -742,173 +541,6 @@ static uint16_t odo_still_cnt;       /* 编码器连续静止周期数（ZUPT）
  * 5=绕行或按记忆前进 6=误抓倒车 7=已到安全区 8=场地导航中 9=撞散目标群
  * 10=原地旋转搜索（看不到目标时不停车） */
 volatile uint8_t track_state;
-
-/* ---------------- 爪内范围（实测标定） ----------------
- * 由 PC 端标定工具（爪内范围标定/claw_zone_tool.py）在 640x360 画面上点出爪内
- * 轮廓，再按 K230_PixelToGround() 相同的地面单应性换算成车前地面 mm 坐标：
- * x 右正、y 前正，原点在车头中轴线与车头交点。两张表分别是闭爪 / 开爪状态下
- * 的爪内区域，顶点沿多边形一周排列，首点不重复。
- */
-#define CLAW_POLY_N 10u
-
-static const float claw_poly_closed[CLAW_POLY_N][2] = {
-    {  64.7f,  49.0f }, {  33.4f,  31.0f }, { -27.0f,  31.2f }, { -57.7f,  49.4f },
-    { -58.0f,  50.8f }, { -53.8f,  79.7f }, { -34.4f, 100.5f }, {  43.0f, 100.2f },
-    {  61.8f,  79.3f }, {  65.0f,  50.4f }
-};
-
-static const float claw_poly_open[CLAW_POLY_N][2] = {
-    { 109.4f,  29.7f }, {-103.0f,  30.4f }, {-109.4f,  53.9f }, {-101.5f,  73.2f },
-    { -98.3f,  79.0f }, { -79.1f,  93.3f }, {  87.4f,  92.7f }, { 106.2f,  78.3f },
-    { 109.2f,  72.5f }, { 116.5f,  53.1f }
-};
-
-/* 射线法：点是否在多边形内 */
-static uint8_t Claw_PointIn(const float poly[CLAW_POLY_N][2], float x, float y)
-{
-    uint8_t i;
-    uint8_t j = (uint8_t)(CLAW_POLY_N - 1u);
-    uint8_t in = 0u;
-
-    for (i = 0u; i < CLAW_POLY_N; i++)
-    {
-        float yi = poly[i][1];
-        float yj = poly[j][1];
-
-        if (((yi > y) != (yj > y))
-            && (x < (poly[j][0] - poly[i][0]) * (y - yi) / (yj - yi) + poly[i][0]))
-        {
-            in = (in != 0u) ? 0u : 1u;
-        }
-        j = i;
-    }
-    return in;
-}
-
-/* 点到多边形边界的最短距离 mm */
-static float Claw_EdgeDist(const float poly[CLAW_POLY_N][2], float x, float y)
-{
-    float best = 1.0e9f;
-    uint8_t i;
-    uint8_t j = (uint8_t)(CLAW_POLY_N - 1u);
-
-    for (i = 0u; i < CLAW_POLY_N; i++)
-    {
-        float ax = poly[j][0];
-        float ay = poly[j][1];
-        float bx = poly[i][0];
-        float by = poly[i][1];
-        float abx = bx - ax;
-        float aby = by - ay;
-        float len2 = abx * abx + aby * aby;
-        float t = 0.0f;
-        float d;
-
-        if (len2 > 1e-6f)
-        {
-            t = ((x - ax) * abx + (y - ay) * aby) / len2;
-            if (t < 0.0f) { t = 0.0f; }
-            if (t > 1.0f) { t = 1.0f; }
-        }
-        d = sqrtf((x - (ax + t * abx)) * (x - (ax + t * abx))
-                  + (y - (ay + t * aby)) * (y - (ay + t * aby)));
-        if (d < best)
-        {
-            best = d;
-        }
-        j = i;
-    }
-    return best;
-}
-
-/* 是否在爪内多边形里：margin > 0 要求离边界至少 margin（更严），
- * margin < 0 允许超出边界 |margin|（更宽松） */
-static uint8_t Claw_InPoly(const float poly[CLAW_POLY_N][2], float x, float y, float margin)
-{
-    uint8_t inside = Claw_PointIn(poly, x, y);
-
-    if (margin >= 0.0f)
-    {
-        return (uint8_t)((inside != 0u) && (Claw_EdgeDist(poly, x, y) >= margin));
-    }
-    return (uint8_t)((inside != 0u) || (Claw_EdgeDist(poly, x, y) <= -margin));
-}
-
-/* 多边形在深度 y 处的横向范围 mm（lo < 0 < hi） */
-static void Claw_XRangeAt(const float poly[CLAW_POLY_N][2], float y, float *lo, float *hi)
-{
-    float ymin = poly[0][1];
-    float ymax = poly[0][1];
-    float mn = 1.0e9f;
-    float mx = -1.0e9f;
-    uint8_t i;
-    uint8_t j = (uint8_t)(CLAW_POLY_N - 1u);
-
-    for (i = 1u; i < CLAW_POLY_N; i++)
-    {
-        if (poly[i][1] < ymin) { ymin = poly[i][1]; }
-        if (poly[i][1] > ymax) { ymax = poly[i][1]; }
-    }
-    if (y < ymin) { y = ymin; }
-    if (y > ymax) { y = ymax; }
-
-    for (i = 0u; i < CLAW_POLY_N; i++)
-    {
-        float yi = poly[i][1];
-        float yj = poly[j][1];
-
-        if ((yi > y) != (yj > y))
-        {
-            float x = poly[i][0] + (y - yi) / (yj - yi) * (poly[j][0] - poly[i][0]);
-
-            if (x < mn) { mn = x; }
-            if (x > mx) { mx = x; }
-        }
-        j = i;
-    }
-    if (mn > mx)
-    {
-        mn = 0.0f;
-        mx = 0.0f;
-    }
-    *lo = mn;
-    *hi = mx;
-}
-
-/* 闭爪多边形的最浅/最深中点 = 闭爪时车停下的目标深度 */
-static float Claw_StopDepth(void)
-{
-    float ymin = claw_poly_closed[0][1];
-    float ymax = ymin;
-    uint8_t i;
-
-    for (i = 1u; i < CLAW_POLY_N; i++)
-    {
-        if (claw_poly_closed[i][1] < ymin) { ymin = claw_poly_closed[i][1]; }
-        if (claw_poly_closed[i][1] > ymax) { ymax = claw_poly_closed[i][1]; }
-    }
-    return (ymin + ymax) * 0.5f;
-}
-
-/* 停车深度处闭爪区域较窄一侧的半宽：“一定能进爪”的横向半宽 */
-static float Claw_InHalf(void)
-{
-    float lo;
-    float hi;
-
-    Claw_XRangeAt(claw_poly_closed, Claw_StopDepth(), &lo, &hi);
-    return (hi < -lo) ? hi : -lo;
-}
-
-/* 停车深度处闭爪区域较宽一侧的半宽：判断“蓝色会不会被夹住”的基准 */
-static float Claw_GrabHalf(void)
-{
-    float lo;
-    float hi;
-
-    Claw_XRangeAt(claw_poly_closed, Claw_StopDepth(), &lo, &hi);
-    return (hi > -lo) ? hi : -lo;
-}
 
 /* 直接按占空比驱动四轮：vx 前进，vy 横移（正=左），wc 差动（正=逆时针）
  * 横移叠加 TRIM=0.12 抵消麦轮前后偏；并保证任意轮占空比不低于
@@ -4339,22 +3971,6 @@ static void Track_Task(void)
     Track_FirstOpen();
 }
 
-/* ================= 通用 Flash 字编程（各日志模块共用） =================
- * H7 的 Flash 只支持按 32 字节 Flash Word 编程，所以每个日志模块都要先把
- * 记录拷进自己对齐到 32 字节的缓冲（xxx_word[32]），再调用本函数。
- * 擦除、读回、校验由各模块自己的 xxx_EraseSector / xxx_Valid 负责。
- */
-static uint8_t Flash_ProgramWord(uint32_t addr, const uint8_t *data)
-{
-    HAL_StatusTypeDef st;
-
-    HAL_FLASH_Unlock();
-    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ALL_ERRORS_BANK1);
-    st = HAL_FLASH_Program(FLASH_TYPEPROGRAM_FLASHWORD, addr, (uint32_t)(uintptr_t)data);
-    HAL_FLASH_Lock();
-
-    return (st == HAL_OK) ? 0u : 1u;
-}
 /* ================= 前 5 次前进距离记录（Flash Sector5，掉电保存） =================
  * 每次上电执行一遍：静止 3s -> 40% 占空比左平移 3s。
  * 左平移期间用 4 路编码器累计脉冲、陀螺仪记录航向：
@@ -4962,104 +4578,6 @@ static void I2C_Probe(void)
     if (i2c_probe_addr(0x69)) { bits |= 0x08u; }
 
     i2c_probe_bits = bits;
-}
-
-/* ================= 软件 PWM 舵机输出 =================
- * 本工程里能干净用作硬件 PWM 的只有 TIM5_CH3/CH4 (PA2/PA3)，
- * 其余定时器都被电机和编码器占用。软件 PWM 可以挂在任意空闲 GPIO 上，
- * 这里同时驱动 8 个常用引脚，信号线插任意一个都能出波形：
- *   PA2 PA3 PA4 PA5 PB6 PB7 PG0 PG1
- */
-#define SWP_A   (GPIO_PIN_2 | GPIO_PIN_3 | GPIO_PIN_4 | GPIO_PIN_5)
-#define SWP_B   (GPIO_PIN_6 | GPIO_PIN_7)
-#define SWP_G   (GPIO_PIN_0 | GPIO_PIN_1)
-
-static void SwServo_Init(void)
-{
-    GPIO_InitTypeDef g = {0};
-
-    (void)HAL_TIM_PWM_Stop(&htim5, TIM_CHANNEL_3);
-    (void)HAL_TIM_PWM_Stop(&htim5, TIM_CHANNEL_4);
-
-    g.Mode = GPIO_MODE_OUTPUT_PP;
-    g.Pull = GPIO_NOPULL;
-    g.Speed = GPIO_SPEED_FREQ_LOW;
-
-    g.Pin = SWP_A; HAL_GPIO_Init(GPIOA, &g);
-    g.Pin = SWP_B; HAL_GPIO_Init(GPIOB, &g);
-    g.Pin = SWP_G; HAL_GPIO_Init(GPIOG, &g);
-
-    GPIOA->BSRR = (uint32_t)SWP_A << 16;
-    GPIOB->BSRR = (uint32_t)SWP_B << 16;
-    GPIOG->BSRR = (uint32_t)SWP_G << 16;
-}
-
-static void SwServo_Write(uint8_t high)
-{
-    if (high)
-    {
-        GPIOA->BSRR = SWP_A;
-        GPIOB->BSRR = SWP_B;
-        GPIOG->BSRR = SWP_G;
-    }
-    else
-    {
-        GPIOA->BSRR = (uint32_t)SWP_A << 16;
-        GPIOB->BSRR = (uint32_t)SWP_B << 16;
-        GPIOG->BSRR = (uint32_t)SWP_G << 16;
-    }
-}
-
-/* 使能 DWT 周期计数器，作为 delay_us 的计时基准 */
-static void SwServo_EnableDWT(void)
-{
-    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
-    *(volatile uint32_t *)0xE0001FB0u = 0xC5ACCE55u;   /* DWT LAR 解锁 */
-    DWT->CYCCNT = 0;
-    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
-}
-
-/* DWT 周期计数器实现的微秒延时：tick 数按 SystemCoreClock 自动换算，
- * 与主频无关（当前 64MHz 下 1us = 64 个周期）。 */
-static void delay_us(uint32_t us)
-{
-    uint32_t start = DWT->CYCCNT;
-    uint32_t ticks = us * (SystemCoreClock / 1000000u);
-    uint32_t guard = 0;
-
-    /* DWT 万一没计数，guard 到上限强制退出，避免死等 */
-    while (((DWT->CYCCNT - start) < ticks) && (++guard < (ticks * 4u)))
-    {
-    }
-}
-
-/* 以固定脉宽持续输出 ms 毫秒 */
-/* 以固定脉宽持续输出 ms 毫秒 */
-static void Servo_Run(uint16_t pulse_us, uint32_t ms)
-{
-    uint32_t start = HAL_GetTick();
-
-    while ((HAL_GetTick() - start) < ms)
-    {
-        SwServo_Write(1);
-        delay_us(pulse_us);
-        SwServo_Write(0);
-        delay_us(20000u - pulse_us);
-    }
-}
-
-/* 爪子张开：正转较长时间（开爪行程长） */
-static void Claw_Open(void)
-{
-    Servo_Run(CLAW_OPEN_US, CLAW_OPEN_MS);
-    Servo_Run(CLAW_STOP_US, 50u);       /* 补一小段停转脉宽，让舵机收住 */
-}
-
-/* 爪子闭合：反转较短时间（闭爪行程短） */
-static void Claw_Close(void)
-{
-    Servo_Run(CLAW_CLOSE_US, CLAW_CLOSE_MS);
-    Servo_Run(CLAW_STOP_US, 50u);
 }
 
 /* ================= K230 通信：USART3 = PD8(TX) / PD9(RX) ================= */
@@ -6471,28 +5989,4 @@ static void Encoder_Poll(void)
         enc_total[i] += (int16_t)(now - enc_last[i]);
         enc_last[i] = now;
     }
-}
-
-/* 设置 TIM5 通道比较值，用作舵机高电平脉宽（500~2500us，1500us 停转）。
- *
- * 注意：脉宽 = 比较值 / 定时器计数时钟。本函数直接把 us 当比较值写入，
- * 所以"比较值 == 微秒数"只在计数时钟为 1MHz 时成立。
- * 当前主频 64MHz、TIM5 预分频 199 -> 计数时钟 320kHz -> 1 计数 = 3.125us，
- * 传入 1500 实际输出约 4.7ms，而不是 1.5ms。
- * 舵机/爪子现已由软件 PWM（SwServo_*）驱动：本函数只在初始化时输出一次
- * 停转脉宽，随后 TIM5 被 SwServo_Init() 停掉，因此不影响实际动作；
- * 但若将来把舵机改接到 PA2/PA3 并由硬件 PWM 驱动，必须重新标定这里。
- */
-static void Servo_SetPulse(uint16_t us)
-{
-    if (us < 500u)
-    {
-        us = 500u;
-    }
-    if (us > 2500u)
-    {
-        us = 2500u;
-    }
-    __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_3, us);
-    __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_4, us);   /* PA3 备用输出 */
 }

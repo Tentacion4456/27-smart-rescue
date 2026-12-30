@@ -83,6 +83,15 @@ echo === compiling BSP ===
 echo === assembling startup ===
 "%AS%" %ASFLAGS% "%PROJ%\startup_stm32h743xx.s" -o "%OBJ%\startup_stm32h743xx.o" || goto :err
 
+echo === compiling Core ===
+"%CC%" %CFLAGS% %INCS% -c "%PROJ%\Core\safety.c"    -o "%OBJ%\safety.o"    || goto :err
+"%CC%" %CFLAGS% %INCS% -c "%PROJ%\Core\claw_geom.c" -o "%OBJ%\claw_geom.o" || goto :err
+
+echo === compiling Driver ===
+"%CC%" %CFLAGS% %INCS% -c "%PROJ%\Driver\motor.c" -o "%OBJ%\motor.o" || goto :err
+"%CC%" %CFLAGS% %INCS% -c "%PROJ%\Driver\servo.c" -o "%OBJ%\servo.o" || goto :err
+"%CC%" %CFLAGS% %INCS% -c "%PROJ%\Driver\flash.c" -o "%OBJ%\flash.o" || goto :err
+
 echo === compiling HAL ===
 for %%F in (stm32h7xx_hal.c stm32h7xx_hal_cortex.c stm32h7xx_hal_rcc.c stm32h7xx_hal_rcc_ex.c stm32h7xx_hal_gpio.c stm32h7xx_hal_spi.c stm32h7xx_hal_tim.c stm32h7xx_hal_tim_ex.c stm32h7xx_hal_dma.c stm32h7xx_hal_dma_ex.c stm32h7xx_hal_pwr.c stm32h7xx_hal_pwr_ex.c stm32h7xx_hal_flash.c stm32h7xx_hal_flash_ex.c stm32h7xx_hal_uart.c stm32h7xx_hal_uart_ex.c) do (
   echo   %%F
@@ -90,7 +99,7 @@ for %%F in (stm32h7xx_hal.c stm32h7xx_hal_cortex.c stm32h7xx_hal_rcc.c stm32h7xx
 )
 
 echo === linking ===
-set LNK="%OBJ%\startup_stm32h743xx.o" "%OBJ%\main.o" "%OBJ%\stm32h7xx_it.o" "%OBJ%\system_stm32h7xx.o" "%OBJ%\bsp.o" "%OBJ%\bsp_clock.o" "%OBJ%\bsp_gpio.o" "%OBJ%\bsp_tim.o" "%OBJ%\bsp_spi.o" "%OBJ%\stm32h7xx_hal.o" "%OBJ%\stm32h7xx_hal_cortex.o" "%OBJ%\stm32h7xx_hal_rcc.o" "%OBJ%\stm32h7xx_hal_rcc_ex.o" "%OBJ%\stm32h7xx_hal_gpio.o" "%OBJ%\stm32h7xx_hal_spi.o" "%OBJ%\stm32h7xx_hal_tim.o" "%OBJ%\stm32h7xx_hal_tim_ex.o" "%OBJ%\stm32h7xx_hal_dma.o" "%OBJ%\stm32h7xx_hal_dma_ex.o" "%OBJ%\stm32h7xx_hal_pwr.o" "%OBJ%\stm32h7xx_hal_pwr_ex.o" "%OBJ%\stm32h7xx_hal_flash.o" "%OBJ%\stm32h7xx_hal_flash_ex.o" "%OBJ%\stm32h7xx_hal_uart.o" "%OBJ%\stm32h7xx_hal_uart_ex.o"
+set LNK="%OBJ%\startup_stm32h743xx.o" "%OBJ%\main.o" "%OBJ%\stm32h7xx_it.o" "%OBJ%\system_stm32h7xx.o" "%OBJ%\bsp.o" "%OBJ%\bsp_clock.o" "%OBJ%\bsp_gpio.o" "%OBJ%\bsp_tim.o" "%OBJ%\bsp_spi.o" "%OBJ%\safety.o" "%OBJ%\claw_geom.o" "%OBJ%\motor.o" "%OBJ%\servo.o" "%OBJ%\flash.o" "%OBJ%\stm32h7xx_hal.o" "%OBJ%\stm32h7xx_hal_cortex.o" "%OBJ%\stm32h7xx_hal_rcc.o" "%OBJ%\stm32h7xx_hal_rcc_ex.o" "%OBJ%\stm32h7xx_hal_gpio.o" "%OBJ%\stm32h7xx_hal_spi.o" "%OBJ%\stm32h7xx_hal_tim.o" "%OBJ%\stm32h7xx_hal_tim_ex.o" "%OBJ%\stm32h7xx_hal_dma.o" "%OBJ%\stm32h7xx_hal_dma_ex.o" "%OBJ%\stm32h7xx_hal_pwr.o" "%OBJ%\stm32h7xx_hal_pwr_ex.o" "%OBJ%\stm32h7xx_hal_flash.o" "%OBJ%\stm32h7xx_hal_flash_ex.o" "%OBJ%\stm32h7xx_hal_uart.o" "%OBJ%\stm32h7xx_hal_uart_ex.o"
 
 rem --info sizes/totals/unused + --symbols mirror the Keil .lnp, so the map
 rem carries the per-object size table and the list of removed sections.
