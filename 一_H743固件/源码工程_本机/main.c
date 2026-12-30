@@ -120,11 +120,6 @@ static TIM_HandleTypeDef *const enc_htim[4] = {&htim2, &htim3, &htim8, &htim4};
 
 /* ---------------- 舵机参数（SG92R 360°连续旋转） ---------------- */
 #define SERVO_STOP_US   1500u           /* 1.5ms 停转；停不住可在 1470~1530 微调 */
-#define SERVO_FWD_US    600u            /* 正转：远低于 1500us，确保有明显转速 */
-#define SERVO_REV_US    2000u           /* 反转：大于 1500us，越大越快 */
-#define SERVO_MOVE_MS   500u            /* 正转/反转时间 */
-#define SERVO_PAUSE_MS  3000u           /* 中间停止时间 */
-#define SERVO_CYCLES    10u             /* 重复次数 */
 
 /* ---------------- 爪子开合（与 SwServo 共用软件 PWM，信号线接 PA4） ----------------
  * 开爪行程长、动作时间长；闭爪行程短、动作时间短
@@ -171,7 +166,6 @@ static void Encoder_Poll(void);
 static uint8_t BMI088_Init(void);
 static void BMI088_Update(void);
 static void Servo_SetPulse(uint16_t us);
-static void Servo_TestSequence(void);
 static void Claw_Open(void);
 static void Claw_Close(void);
 static uint8_t Track_IsIsolated(uint8_t idx, uint8_t n);
@@ -244,31 +238,7 @@ static void Motor_Set(uint8_t idx, float duty)
     }
 }
 
-/* ================= 基础运动 + 陀螺仪航向闭环 =================
- * 坐标：x 向前、y 向左、yaw 逆时针为正（俯视）。
- * 本模块 +Z 朝下安装（静止时加速度 Z ≈ -1g）：
- *   物理逆时针角速度 = -(gz_raw - bias) / 32.768  [dps]
- *
- * 控制：
- *   1) 前进/后退/左右平移：陀螺仪锁航向，yaw 误差 -> 差动占空比 wc
- *   2) 原地旋转：目标 = 进入动作时的 yaw ± 90°，PD 控制到位后停
- *   3) 左右平移占空比 = 正常 ×1.5
- *   4) 全程按 20ms 记录陀螺仪到 Flash
- */
 
-#define MOTION_DUTY          0.40f      /* 本次任务：40% 占空比前进 */
-#define MOTION_STRAFE_GAIN   1.5f       /* 左右平移 150% */
-
-/* 平移方向微调：航向锁住后若仍有斜移，再微调这两个前后分量
- * 左移偏后 -> 增大 STRAFE_TRIM_LEFT_VX（正值=向前）
- * 右移偏前 -> 减小 STRAFE_TRIM_RIGHT_VX（负值=向后）
- */
-/* 左平移前向补偿：起步后 1.2s 内从 0.20 线性衰减到 0
- * 总冲量 = 0.5 × 0.20 × 1.2s = 0.12，与实测需要的补偿量相当；
- * 把修正集中在起步阶段，短距离左移也能及时补掉起步时的向后踢。 */
-#define STRAFE_TRIM_LEFT_PEAK   0.20f
-#define STRAFE_TRIM_LEFT_RAMP   1200u
-#define STRAFE_TRIM_RIGHT_VX    0.0f
 
 #define YAW_LSB_PER_DPS      32.768f    /* 陀螺仪 ±1000dps */
 #define GYRO_CAL_MS          2000u      /* 上电静止前 2s 标定零偏 */
@@ -281,69 +251,16 @@ static void Motor_Set(uint8_t idx, float duty)
 #define GYRO_ZUPT_RATE_DPS   1.5f
 #define GYRO_ZUPT_ALPHA      0.02f
 
-/* 平移航向保持：yaw误差(deg) -> 期望角速度(dps) -> 差动占空比 */
-#define HOLD_RATE_KP         3.0f
-#define HOLD_RATE_MAX        45.0f
-#define HOLD_DUTY_KR         0.0025f
-#define HOLD_DUTY_MAX        0.16f
-#define HOLD_KI              0.012f
-#define HOLD_I_MAX           30.0f
 
-/* 原地旋转：角度 -> 期望角速度 -> 速度环(前馈+PI) -> 占空比
- * 速度环积分负责补掉静摩擦，避免“差十几度时占空比太小、车卡住不动”
- */
-#define ROT_RATE_KP          2.0f      /* dps per deg */
-#define ROT_RATE_MAX         130.0f    /* 期望角速度上限 */
-#define ROT_FF_PER_DPS       0.0028f   /* 期望角速度前馈: duty per dps */
-#define ROT_RATE_KR          0.0022f   /* 速度误差 -> duty */
-#define ROT_RATE_KI          0.0080f   /* 速度误差积分 -> duty */
-#define ROT_INT_MAX          0.10f     /* 积分输出限幅(duty) */
-#define ROT_DUTY_MAX         0.45f     /* 旋转最大占空比（调大，防卡住） */
-#define ROT_MIN_DUTY         0.18f     /* 离目标较远时的最小占空比，硬顶过静摩擦 */
-#define ROT_MIN_ANGLE_DEG    15.0f     /* 低于该误差后交给速度环收尾 */
-#define ROT_TOL_DEG          2.0f
-#define ROT_TOL_RATE_DPS     12.0f
-#define ROT_TIMEOUT_MS       5000u
 
-typedef enum
-{
-    MOVE_STOP = 0,
-    MOVE_TRANSLATE = 1,
-    MOVE_ROTATE = 2
-} MoveType;
-
-typedef struct
-{
-    MoveType type;
-    float vx;           /* +前进 / -后退 */
-    float vy;           /* +左移 / -右移 */
-    float dir;          /* 旋转方向：+1 逆时针 / -1 顺时针 */
-    float gain;         /* 占空比倍率：平移用 1.5 */
-    uint32_t ms;        /* 停止/平移时长；旋转时为超时保护 */
-} MotionStep;
-
-static const MotionStep g_motion[] =
-{
-    { MOVE_STOP,      0.0f,  0.0f,  0.0f, 1.0f, 3000u},  /* 上电先静止 3s */
-    { MOVE_TRANSLATE, 0.0f,  1.0f,  0.0f, 1.0f, 3000u},  /* 40% 占空比左平移 3s */
-};
-
-#define MOTION_STEPS  (sizeof(g_motion) / sizeof(g_motion[0]))
 
 /* 运动 / 航向状态（ST-Link 可读） */
-volatile uint8_t  motion_running;      /* 1=序列执行中 */
-volatile uint8_t  motion_done;         /* 1=序列结束 */
-volatile uint8_t  motion_step;         /* 当前动作序号 */
-volatile uint32_t motion_total_ms;     /* 序列累计时间（用于记录时间戳） */
 volatile float    gyro_yaw_deg;        /* 积分航向，逆时针为正 */
 volatile float    gyro_rate_dps;       /* 当前物理角速度，逆时针为正 */
 volatile float    gyro_bias_z;         /* 陀螺仪 Z 零偏（LSB） */
 volatile uint8_t  gyro_ready;          /* 1=零偏标定完成 */
 
 /* 距离记录模块（实现在下面的 Flash 记录区） */
-static void Dist_MeasureStart(void);
-static void Dist_MeasureUpdate(void);
-static void Dist_MeasureFinish(void);
 void DistLog_Boot(void);
 
 /* 爪内目标倒车日志（实现在下面的 Flash 记录区，掉电保存） */
@@ -355,17 +272,10 @@ void RecoverLog_Boot(void);
 static void RecoverLog_OnArrival(uint32_t now);
 static void RecoverLog_Task(uint32_t now);
 
-static float   heading_integ;          /* 平移航向保持积分项 */
-static float   rot_target_deg;         /* 当前旋转目标角 */
-static float   rot_rate_integ;         /* 旋转速度环积分（克服静摩擦） */
 static float   gyro_rate_filt;         /* 低通后的角速度，用于控制 */
 static uint8_t gyro_zupt_active;       /* 1=静止中：冻结航向积分并跟踪零偏 */
 static float   gyro_cal_sum;           /* 零偏标定累加 */
 static uint16_t gyro_cal_n;            /* 零偏标定样本数 */
-static uint8_t m_step;
-static uint8_t m_started;
-static uint32_t m_step_t0;
-static uint32_t m_start_t0;
 
 static float clampf(float v, float lo, float hi)
 {
@@ -413,246 +323,6 @@ static void Gyro_Update(float dt_s)
     else
     {
         gyro_yaw_deg += rate * GYRO_YAW_SCALE * dt_s;
-    }
-}
-
-/* 平移时的航向保持差动占空比（正=逆时针修正） */
-static float Heading_Hold_Duty(void)
-{
-    float err = -gyro_yaw_deg;
-    float rate_cmd;
-    float duty;
-
-    heading_integ += err * ((float)CTRL_PERIOD_MS / 1000.0f);
-    heading_integ = clampf(heading_integ, -HOLD_I_MAX, HOLD_I_MAX);
-
-    rate_cmd = clampf(HOLD_RATE_KP * err, -HOLD_RATE_MAX, HOLD_RATE_MAX);
-    duty = HOLD_DUTY_KR * (rate_cmd - gyro_rate_filt) + HOLD_KI * heading_integ;
-
-    return clampf(duty, -HOLD_DUTY_MAX, HOLD_DUTY_MAX);
-}
-
-/* 原地旋转：角度环 + 速度环（前馈 + PI），*done=1 表示已到 ±90° */
-static float Rotate_Duty(float *err_out, uint8_t *done)
-{
-    float err = rot_target_deg - gyro_yaw_deg;
-    float rate_cmd;
-    float rate_err;
-    float duty;
-    float dt = (float)CTRL_PERIOD_MS / 1000.0f;
-
-    *err_out = err;
-    *done = 0u;
-
-    if ((err <= ROT_TOL_DEG) && (err >= -ROT_TOL_DEG) &&
-        (gyro_rate_filt <= ROT_TOL_RATE_DPS) && (gyro_rate_filt >= -ROT_TOL_RATE_DPS))
-    {
-        *done = 1u;
-        return 0.0f;
-    }
-
-    rate_cmd = clampf(ROT_RATE_KP * err, -ROT_RATE_MAX, ROT_RATE_MAX);
-    rate_err = rate_cmd - gyro_rate_filt;
-
-    /* 速度误差积分：补掉静摩擦，让小车在最后几度也能慢慢转到位 */
-    rot_rate_integ += ROT_RATE_KI * rate_err * dt;
-    rot_rate_integ = clampf(rot_rate_integ, -ROT_INT_MAX, ROT_INT_MAX);
-
-    /* 快到位时慢慢卸掉积分，避免冲过 90° */
-    if ((err < 8.0f) && (err > -8.0f))
-    {
-        rot_rate_integ *= 0.95f;
-    }
-
-    duty = ROT_FF_PER_DPS * rate_cmd + ROT_RATE_KR * rate_err + rot_rate_integ;
-    duty = clampf(duty, -ROT_DUTY_MAX, ROT_DUTY_MAX);
-
-    /* 离目标还远时保证一个较大的最小占空比，直接压过静摩擦 */
-    if ((err > ROT_MIN_ANGLE_DEG) && (duty >= 0.0f) && (duty < ROT_MIN_DUTY))
-    {
-        duty = ROT_MIN_DUTY;
-    }
-    if ((err < -ROT_MIN_ANGLE_DEG) && (duty <= 0.0f) && (duty > -ROT_MIN_DUTY))
-    {
-        duty = -ROT_MIN_DUTY;
-    }
-
-    return duty;
-}
-
-/* 直接按“占空比”计算四轮：wc 为差动占空比（正=逆时针） */
-static void Motion_Apply(float vx, float vy, float wc, float gain)
-{
-    float base = MOTION_DUTY * gain;
-    float fl = (vx - vy) * base - wc;   /* 左前 B */
-    float fr = (vx + vy) * base + wc;   /* 右前 D */
-    float rl = (vx + vy) * base - wc;   /* 左后 A */
-    float rr = (vx - vy) * base + wc;   /* 右后 C */
-
-    Motor_Set(1, fl * MOTOR_SIGN_B);
-    Motor_Set(3, fr * MOTOR_SIGN_D);
-    Motor_Set(0, rl * MOTOR_SIGN_A);
-    Motor_Set(2, rr * MOTOR_SIGN_C);
-}
-
-static void Motion_EnterStep(uint8_t idx)
-{
-    m_step = idx;
-    motion_step = idx;
-    m_step_t0 = HAL_GetTick();
-    heading_integ = 0.0f;
-    rot_rate_integ = 0.0f;
-
-    if (g_motion[idx].type == MOVE_ROTATE)
-    {
-        rot_target_deg = gyro_yaw_deg + (g_motion[idx].dir * 90.0f);
-    }
-
-    /* 进入“前进”动作：开始记录编码器和陀螺仪 */
-    if (idx == 1u)
-    {
-        Dist_MeasureStart();
-    }
-}
-
-static void Motion_NextStep(void)
-{
-    uint8_t next = (uint8_t)(m_step + 1u);
-
-    /* 离开“前进”动作：结算本次距离并写入 Flash */
-    if (m_step == 1u)
-    {
-        Dist_MeasureFinish();
-    }
-
-    if (next >= MOTION_STEPS)
-    {
-        Motion_Apply(0.0f, 0.0f, 0.0f, 1.0f);
-        HAL_GPIO_WritePin(STBY_PORT, STBY_PIN, GPIO_PIN_RESET);
-        motion_running = 0;
-        motion_done = 1;
-        m_step = next;
-        motion_step = next;
-        return;
-    }
-
-    /* 从“上电静止”进入第一个正式动作时，把当前航向作为 0° 基准 */
-    if ((m_step == 0u) && (next == 1u) && (gyro_ready != 0u))
-    {
-        gyro_yaw_deg = 0.0f;
-    }
-
-    Motion_EnterStep(next);
-
-    if (g_motion[next].type == MOVE_TRANSLATE)
-    {
-        Motion_Apply(g_motion[next].vx, g_motion[next].vy, 0.0f, g_motion[next].gain);
-    }
-    else
-    {
-        Motion_Apply(0.0f, 0.0f, 0.0f, 1.0f);
-    }
-}
-
-/* 主循环每 5ms 调用：运动序列 + 航向闭环 */
-static void Motion_Task(void)
-{
-    uint32_t now = HAL_GetTick();
-    const MotionStep *s;
-
-    if (m_step >= MOTION_STEPS)
-    {
-        return;
-    }
-
-    if (!m_started)
-    {
-        m_started = 1;
-        m_start_t0 = now;
-        motion_running = 1;
-        motion_done = 0;
-        HAL_GPIO_WritePin(STBY_PORT, STBY_PIN, GPIO_PIN_SET);
-        Motion_EnterStep(0);
-        Motion_Apply(0.0f, 0.0f, 0.0f, 1.0f);
-        return;
-    }
-
-    motion_total_ms = now - m_start_t0;
-    s = &g_motion[m_step];
-
-    switch (s->type)
-    {
-    case MOVE_ROTATE:
-        if (gyro_ready != 0u)
-        {
-            float err;
-            uint8_t done;
-            float wc = Rotate_Duty(&err, &done);
-
-            if ((done != 0u) || ((now - m_step_t0) >= s->ms))
-            {
-                Motion_Apply(0.0f, 0.0f, 0.0f, 1.0f);
-                Motion_NextStep();
-            }
-            else
-            {
-                Motion_Apply(0.0f, 0.0f, wc, 1.0f);
-            }
-        }
-        else
-        {
-            /* 陀螺仪不可用时退化为开环旋转 700ms */
-            if ((now - m_step_t0) >= 700u)
-            {
-                Motion_Apply(0.0f, 0.0f, 0.0f, 1.0f);
-                Motion_NextStep();
-            }
-            else
-            {
-                Motion_Apply(0.0f, 0.0f, s->dir * MOTION_DUTY, 1.0f);
-            }
-        }
-        break;
-
-    case MOVE_TRANSLATE:
-        if ((now - m_step_t0) >= s->ms)
-        {
-            Motion_Apply(0.0f, 0.0f, 0.0f, 1.0f);
-            Motion_NextStep();
-        }
-        else
-        {
-            float wc = (gyro_ready != 0u) ? Heading_Hold_Duty() : 0.0f;
-
-            Dist_MeasureUpdate();   /* 记录本次前进过程中的航向偏差 */
-            float vx_cmd = s->vx;
-
-            if (s->vy > 0.0f)
-            {
-                uint32_t el = now - m_step_t0;
-
-                if (el < STRAFE_TRIM_LEFT_RAMP)
-                {
-                    vx_cmd += STRAFE_TRIM_LEFT_PEAK *
-                              (1.0f - (float)el / (float)STRAFE_TRIM_LEFT_RAMP);
-                }
-            }
-            else if (s->vy < 0.0f)
-            {
-                vx_cmd += STRAFE_TRIM_RIGHT_VX;
-            }
-
-            Motion_Apply(vx_cmd, s->vy, wc, s->gain);
-        }
-        break;
-
-    default:    /* MOVE_STOP */
-        Motion_Apply(0.0f, 0.0f, 0.0f, 1.0f);
-        if ((now - m_step_t0) >= s->ms)
-        {
-            Motion_NextStep();
-        }
-        break;
     }
 }
 
@@ -3631,13 +3301,11 @@ static void Track_Task(void)
     float wc;
     float target_gy = -1.0f;
     float target_gx = 0.0f;
-    uint8_t contact = 0u;
     uint8_t blue_claw = 0u;
     uint8_t obs_found = 0u;
     float obs_x = 0.0f;
     float obs_y = 0.0f;
     uint8_t target_cls;
-    uint8_t cluster_near = 0u;
 
     Track_OdoUpdate();
 
@@ -3894,32 +3562,6 @@ static void Track_Task(void)
                 best = i;
             }
         }
-#if 0
-        /* 旧规则（保留备份）：优先选“落单”的绿方块（附近没有别的绿/蓝目标） */
-        {
-            uint8_t iso = 0xFFu;
-            int16_t iso_cy = -1;
-
-            for (i = 0u; i < n; i++)
-            {
-                if (k230_cls[i] != target_cls)
-                {
-                    continue;
-                }
-                if ((Track_IsIsolated(i, n) != 0u) && (k230_cy[i] > iso_cy))
-                {
-                    iso_cy = k230_cy[i];
-                    iso = i;
-                }
-            }
-            if (iso != 0xFFu)
-            {
-                best = iso;
-                best_cx = k230_cx[iso];
-                best_cy = k230_cy[iso];
-            }
-        }
-#endif
     }
     else
     {
@@ -4017,38 +3659,6 @@ static void Track_Task(void)
             /* 按周围蓝色位置规划对准位置，避免把蓝色夹进来 */
             grab_offset = Track_PlanOffset(target_gx, target_gy, n);
         }
-
-        /* 目标是否和别的绿/蓝方块聚在一起（只对抓第一块时判断） */
-#if 0
-        /* 旧规则（保留备份）：聚团判断，用于撞散 */
-        if ((grab_phase == 0u) && (k230_cls[best] == 0u))
-        {
-            for (i = 0u; i < n; i++)
-            {
-                float ddx;
-                float ddy;
-
-                if (i == best)
-                {
-                    continue;
-                }
-                if ((k230_cls[i] != 0u) && (k230_cls[i] != TRACK_BLUE_CLS))
-                {
-                    continue;
-                }
-                if ((k230_gy[i] <= 10.0f) || (k230_gy[i] > SCATTER_NEAR_MM))
-                {
-                    continue;
-                }
-                ddx = k230_gx[i] - target_gx;
-                ddy = k230_gy[i] - target_gy;
-                if ((ddx * ddx + ddy * ddy) <= (SCATTER_CLUSTER_MM * SCATTER_CLUSTER_MM))
-                {
-                    cluster_near++;
-                }
-            }
-        }
-#endif
     }
     {
         uint32_t cnt = k230_frame_cnt;
@@ -4301,24 +3911,6 @@ static void Track_Task(void)
     err = (int32_t)best_cx - TRACK_CENTER_PX;
     aerr = (err < 0) ? -err : err;
 
-#if 0
-    /* 旧逻辑（保留备份）：目标聚在一起先闭爪冲撞撞散，再后退观察重新选目标 */
-    if ((grab_phase == 0u) && (cluster_near != 0u)
-        && ((now - scatter_cool_ms) >= SCATTER_COOLDOWN_MS))
-    {
-        scatter_step = 0u;
-        scatter_t0 = now;
-        scatter_dist = 0.0f;
-        track_mode = TMODE_SCATTER;
-        Track_Stop();
-        last_vx = 0.0f;
-        last_vy = 0.0f;
-        last_wc = 0.0f;
-        track_state = 9u;
-        return;
-    }
-#endif
-
     /* 蓝色挡在车与绿色目标之间：横向让开（装爪阶段交给新流程处理） */
     if ((obs_found != 0u) && (obs_y < (target_gy - 25.0f)) && (grab_step == 0u))
     {
@@ -4332,57 +3924,6 @@ static void Track_Task(void)
         last_wc = 0.0f;
         return;
     }
-
-#if 0
-    /* ===== 旧抓取逻辑（保留备份）：接触判定 + 闭爪 + 误抓确认 ===== */
-    /* 接触（闭爪）判定：绿色必须在闭爪标定区内（离边界留 3mm 余量）、
-     * 且横向对准规划位置，爪内不能有蓝色，距离不超过停车深度。
-     * 连续 3 个周期成立才闭爪。
-     */
-    contact = 0u;
-    if ((grab_ok != 0u) && (blue_claw == 0u) && (claw_ready != 0u)
-        && (target_gy > 0.0f) && (target_gy <= Claw_StopDepth())
-        && (Claw_InPoly(claw_poly_closed, target_gx, target_gy, CLAW_MARGIN_MM) != 0u)
-        && (fabsf(target_gx - grab_offset) <= TRACK_ALIGN_TOL_MM))
-    {
-        contact = 1u;
-    }
-
-    if (contact != 0u)
-    {
-        track_contact_cnt++;
-        if (track_contact_cnt >= TRACK_CONFIRM_N)
-        {
-            track_contact_cnt = 0u;
-            Track_Stop();
-
-            Track_ClawClose();
-
-            /* 闭爪后先确认是不是抓到了蓝色 */
-            verify_blue = 0u;
-            mode_t0 = now;
-            track_mode = TMODE_VERIFY;
-            track_state = 4u;
-            last_vx = 0.0f;
-            last_vy = 0.0f;
-            last_wc = 0.0f;
-            return;
-        }
-    }
-    else
-    {
-        track_contact_cnt = 0u;
-    }
-
-    /* 抓取前必须保证爪子是张开的：接近目标时如果还没开爪就先开 */
-    if ((grab_phase != 3u) && (claw_ready == 0u)
-        && (target_gy > 0.0f) && (target_gy <= TRACK_PREOPEN_MM))
-    {
-        claw_preopened = 1u;
-        Track_ClawOpen();
-    }
-#endif
-    (void)contact;
 
     /* ================= 新抓取流程 =================
      * 0 接近：跟到目标 100mm 内
@@ -4798,99 +4339,11 @@ static void Track_Task(void)
     Track_FirstOpen();
 }
 
-/* ================= 陀螺仪数据记录（内部 Flash，掉电保存） =================
- * 使用 Bank1 的 Sector6 / Sector7（各 128KB，远离代码区），乒乓写入：
- *   第 1 次运行 -> Sector6，第 2 次 -> Sector7，第 3 次 -> Sector6 ...
- * 每次上电先把“上一份完整日志”复制到 RAM（prev_log_*），然后再运行并记录新日志；
- * 新日志写到另一个扇区，所以即使运行中断电，上一份完整数据也不会丢。
- *
- * Flash 布局（每个扇区）：
- *   0x00 ~ 0x1F : 日志头（magic / run_id / 采样间隔 / 上限）
- *   0x20 ~ 0x3F : 完成记录（写完才写，含样本数 + 校验和）
- *   0x40 起     : 样本记录，每条 8 字节：t_ms(2) + gx/gy/gz(各2)
- *
- * 每条记录 = 序列开始后的毫秒数 + 陀螺仪三轴原始值（32.768 LSB/dps）。
+/* ================= 通用 Flash 字编程（各日志模块共用） =================
+ * H7 的 Flash 只支持按 32 字节 Flash Word 编程，所以每个日志模块都要先把
+ * 记录拷进自己对齐到 32 字节的缓冲（xxx_word[32]），再调用本函数。
+ * 擦除、读回、校验由各模块自己的 xxx_EraseSector / xxx_Valid 负责。
  */
-
-#define LOG_SECTOR_A_ADDR   0x080C0000u     /* Bank1 Sector6 */
-#define LOG_SECTOR_B_ADDR   0x080E0000u     /* Bank1 Sector7 */
-#define LOG_MAGIC           0x4759524Fu     /* 'GYRO' */
-#define LOG_DONE_MAGIC      0x444F4E45u     /* 'DONE' */
-#define LOG_VERSION         1u
-#define LOG_REC_OFFSET      64u
-#define LOG_MAX_SAMPLES     1400u           /* 21s @ 50Hz ≈ 1050 条，留余量 */
-#define LOG_SAMPLE_MS       20u
-
-typedef struct
-{
-    uint32_t magic;
-    uint32_t version;
-    uint32_t run_id;
-    uint32_t reserved0;
-    uint16_t interval_ms;
-    uint16_t max_samples;
-    uint32_t reserved1[3];
-} LogHeader;
-
-typedef struct
-{
-    uint32_t done_magic;
-    uint32_t count;
-    uint32_t checksum;
-    uint32_t reserved[5];
-} LogDone;
-
-typedef struct
-{
-    uint16_t t_ms;
-    int16_t  gx;
-    int16_t  gy;
-    int16_t  gz;
-} GyroSample;
-
-/* 上一份完整日志（上电时从 Flash 复制到 RAM，方便 ST-Link 直接读取） */
-volatile uint8_t  prev_log_valid;
-volatile uint32_t prev_log_run_id;
-volatile uint16_t prev_log_count;
-volatile uint16_t prev_log_interval_ms;
-volatile uint32_t prev_log_flash_addr;
-volatile int16_t  prev_gyro_min[3];
-volatile int16_t  prev_gyro_max[3];
-volatile uint8_t  prev_log_raw[LOG_MAX_SAMPLES * 8u];
-
-/* 本次运行记录状态 */
-volatile uint8_t  rec_state;        /* 0=未开始 1=记录中 2=完成 3=Flash错误 */
-volatile uint16_t rec_count;
-volatile uint32_t rec_run_id;
-
-static uint32_t rec_flash_base;
-static uint32_t rec_flash_next;
-static uint32_t rec_checksum;
-static uint8_t  rec_stage[32] __attribute__((aligned(32)));
-static uint8_t  rec_stage_len;
-static uint8_t  log_word[32] __attribute__((aligned(32)));
-
-static uint8_t Flash_EraseSector(uint32_t base)
-{
-    FLASH_EraseInitTypeDef erase = {0};
-    uint32_t sector_err = 0;
-    HAL_StatusTypeDef st;
-
-    HAL_FLASH_Unlock();
-    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ALL_ERRORS_BANK1);
-
-    erase.TypeErase = FLASH_TYPEERASE_SECTORS;
-    erase.Banks = FLASH_BANK_1;
-    erase.Sector = (base == LOG_SECTOR_A_ADDR) ? FLASH_SECTOR_6 : FLASH_SECTOR_7;
-    erase.NbSectors = 1;
-    erase.VoltageRange = FLASH_VOLTAGE_RANGE_3;
-
-    st = HAL_FLASHEx_Erase(&erase, &sector_err);
-    HAL_FLASH_Lock();
-
-    return (st == HAL_OK) ? 0u : 1u;
-}
-
 static uint8_t Flash_ProgramWord(uint32_t addr, const uint8_t *data)
 {
     HAL_StatusTypeDef st;
@@ -4902,251 +4355,6 @@ static uint8_t Flash_ProgramWord(uint32_t addr, const uint8_t *data)
 
     return (st == HAL_OK) ? 0u : 1u;
 }
-
-/* 校验并读取一个扇区的日志头；有效返回 1 */
-static uint8_t Log_LoadHeader(uint32_t base, uint16_t *count, uint32_t *run_id)
-{
-    const LogHeader *h = (const LogHeader *)base;
-    const LogDone *d = (const LogDone *)(base + 32u);
-    const uint8_t *rec = (const uint8_t *)(base + LOG_REC_OFFSET);
-    uint32_t sum = 0;
-    uint32_t i;
-    uint16_t n;
-
-    if ((h->magic != LOG_MAGIC) || (h->version != LOG_VERSION))
-    {
-        return 0u;
-    }
-    if (d->done_magic != LOG_DONE_MAGIC)
-    {
-        return 0u;                      /* 上次运行没写完 */
-    }
-
-    n = (uint16_t)d->count;
-    if ((n == 0u) || (n > LOG_MAX_SAMPLES) || (h->max_samples < n))
-    {
-        return 0u;
-    }
-
-    for (i = 0; i < ((uint32_t)n * 8u); i++)
-    {
-        sum += rec[i];
-    }
-    if (sum != d->checksum)
-    {
-        return 0u;
-    }
-
-    *count = n;
-    *run_id = h->run_id;
-    return 1u;
-}
-
-/* 把上一份日志复制到 RAM，并统计三轴最小/最大值 */
-static void Log_CopyToRam(uint32_t base, uint16_t count)
-{
-    const uint8_t *src = (const uint8_t *)(base + LOG_REC_OFFSET);
-    uint32_t i;
-    int16_t v;
-    int16_t mn[3];
-    int16_t mx[3];
-    uint8_t axis;
-
-    for (i = 0; i < ((uint32_t)count * 8u); i++)
-    {
-        prev_log_raw[i] = src[i];
-    }
-
-    mn[0] = mn[1] = mn[2] = 32767;
-    mx[0] = mx[1] = mx[2] = -32768;
-
-    for (i = 0; i < count; i++)
-    {
-        const uint8_t *p = &prev_log_raw[i * 8u];
-        for (axis = 0; axis < 3u; axis++)
-        {
-            v = (int16_t)((uint16_t)p[2u + axis * 2u] | ((uint16_t)p[3u + axis * 2u] << 8));
-            if (v < mn[axis]) { mn[axis] = v; }
-            if (v > mx[axis]) { mx[axis] = v; }
-        }
-    }
-
-    for (axis = 0; axis < 3u; axis++)
-    {
-        prev_gyro_min[axis] = mn[axis];
-        prev_gyro_max[axis] = mx[axis];
-    }
-}
-
-/**
- * @brief  上电调用一次：读取上一份日志到 RAM，选择另一个扇区并擦除，准备记录
- * @note   擦除 128KB 扇区约 1~2 秒，会发生在动作序列开始之前
- */
-void GyroLog_Boot(void)
-{
-    uint16_t count_a = 0;
-    uint16_t count_b = 0;
-    uint32_t id_a = 0;
-    uint32_t id_b = 0;
-    uint8_t ok_a = Log_LoadHeader(LOG_SECTOR_A_ADDR, &count_a, &id_a);
-    uint8_t ok_b = Log_LoadHeader(LOG_SECTOR_B_ADDR, &count_b, &id_b);
-    uint32_t prev_base = 0;
-    uint32_t prev_id = 0;
-    uint16_t prev_cnt = 0;
-    uint32_t target;
-    LogHeader h;
-    uint8_t i;
-
-    prev_log_valid = 0;
-
-    if ((ok_a != 0u) && ((ok_b == 0u) || (id_a >= id_b)))
-    {
-        prev_base = LOG_SECTOR_A_ADDR;
-        prev_id = id_a;
-        prev_cnt = count_a;
-    }
-    else if (ok_b != 0u)
-    {
-        prev_base = LOG_SECTOR_B_ADDR;
-        prev_id = id_b;
-        prev_cnt = count_b;
-    }
-
-    if (prev_base != 0u)
-    {
-        prev_log_valid = 1;
-        prev_log_run_id = prev_id;
-        prev_log_count = prev_cnt;
-        prev_log_interval_ms = LOG_SAMPLE_MS;
-        prev_log_flash_addr = prev_base;
-        Log_CopyToRam(prev_base, prev_cnt);
-    }
-
-    /* 新日志写到另一个扇区，保证上一份完整日志在本次运行期间不被破坏 */
-    target = (prev_base == LOG_SECTOR_A_ADDR) ? LOG_SECTOR_B_ADDR : LOG_SECTOR_A_ADDR;
-    rec_flash_base = target;
-    rec_run_id = (prev_base != 0u) ? (prev_id + 1u) : 1u;
-    rec_count = 0;
-    rec_checksum = 0;
-    rec_stage_len = 0;
-    rec_flash_next = target + LOG_REC_OFFSET;
-
-    if (Flash_EraseSector(target) != 0u)
-    {
-        rec_state = 3;                  /* Flash 错误，动作照常执行，只是不记录 */
-        return;
-    }
-
-    /* 写日志头（32 字节） */
-    for (i = 0; i < 32u; i++)
-    {
-        log_word[i] = 0;
-    }
-    h.magic = LOG_MAGIC;
-    h.version = LOG_VERSION;
-    h.run_id = rec_run_id;
-    h.reserved0 = 0;
-    h.interval_ms = LOG_SAMPLE_MS;
-    h.max_samples = LOG_MAX_SAMPLES;
-    h.reserved1[0] = 0;
-    h.reserved1[1] = 0;
-    h.reserved1[2] = 0;
-
-    {
-        const uint8_t *p = (const uint8_t *)&h;
-        for (i = 0; i < 32u; i++)
-        {
-            log_word[i] = p[i];
-        }
-    }
-
-    if (Flash_ProgramWord(target, log_word) != 0u)
-    {
-        rec_state = 3;
-        return;
-    }
-
-    rec_state = 1;
-}
-
-/* 追加一条陀螺仪记录（每 20ms 调一次） */
-void GyroLog_Append(uint16_t t_ms)
-{
-    GyroSample s;
-    const uint8_t *p = (const uint8_t *)&s;
-    uint8_t i;
-
-    if ((rec_state != 1u) || (rec_count >= LOG_MAX_SAMPLES))
-    {
-        return;
-    }
-
-    s.t_ms = t_ms;
-    s.gx = bmi_gyro_raw[0];
-    s.gy = bmi_gyro_raw[1];
-    s.gz = bmi_gyro_raw[2];
-
-    for (i = 0; i < 8u; i++)
-    {
-        rec_stage[rec_stage_len++] = p[i];
-        rec_checksum += p[i];
-    }
-    rec_count++;
-
-    if (rec_stage_len >= 32u)
-    {
-        (void)Flash_ProgramWord(rec_flash_next, rec_stage);
-        rec_flash_next += 32u;
-        rec_stage_len = 0;
-    }
-}
-
-/* 序列结束后调用：补写最后一个 Flash 字，再写完成标记 */
-void GyroLog_Finish(void)
-{
-    LogDone d;
-    const uint8_t *p;
-    uint8_t i;
-
-    if (rec_state != 1u)
-    {
-        return;
-    }
-
-    if (rec_stage_len > 0u)
-    {
-        while (rec_stage_len < 32u)
-        {
-            rec_stage[rec_stage_len++] = 0xFF;
-        }
-        (void)Flash_ProgramWord(rec_flash_next, rec_stage);
-        rec_flash_next += 32u;
-        rec_stage_len = 0;
-    }
-
-    for (i = 0; i < 32u; i++)
-    {
-        log_word[i] = 0;
-    }
-    d.done_magic = LOG_DONE_MAGIC;
-    d.count = rec_count;
-    d.checksum = rec_checksum;
-    d.reserved[0] = 0;
-    d.reserved[1] = 0;
-    d.reserved[2] = 0;
-    d.reserved[3] = 0;
-    d.reserved[4] = 0;
-
-    p = (const uint8_t *)&d;
-    for (i = 0; i < 32u; i++)
-    {
-        log_word[i] = p[i];
-    }
-    (void)Flash_ProgramWord(rec_flash_base + 32u, log_word);
-
-    rec_state = 2;
-}
-
 /* ================= 前 5 次前进距离记录（Flash Sector5，掉电保存） =================
  * 每次上电执行一遍：静止 3s -> 40% 占空比左平移 3s。
  * 左平移期间用 4 路编码器累计脉冲、陀螺仪记录航向：
@@ -5175,7 +4383,6 @@ void GyroLog_Finish(void)
 #define DIST_WHEEL_DIA_MM   114.0f
 #define DIST_MM_PER_TICK    (3.14159265f * DIST_WHEEL_DIA_MM / DIST_COUNTS_PER_REV)
 /* 麦轮横移时，地面实际左移距离 ≈ 轮子滚动距离 × 0.784（5 次实测标定） */
-#define STRAFE_DIST_SCALE   0.784f
 
 typedef struct __attribute__((packed))
 {
@@ -5192,7 +4399,6 @@ typedef struct __attribute__((packed))
 /* 最近 5 次（下标 0 = 最新一次），ST-Link 可直接读取 */
 volatile uint8_t  dist_count;                   /* 已加载的有效条数 0~5 */
 volatile uint8_t  dist_total_valid;             /* Flash 中有效记录总数 */
-volatile uint8_t  dist_run_allowed;             /* 1=本次上电运行新测试；0=只读模式 */
 volatile uint32_t dist_seq[DIST_KEEP];
 volatile int16_t  dist_enc[DIST_KEEP][4];
 volatile float    dist_mm[DIST_KEEP];
@@ -5203,13 +4409,6 @@ volatile uint32_t dist_addr[DIST_KEEP];         /* 对应 Flash 地址 */
 volatile uint32_t dist_next_seq;                /* 下一次运行序号 */
 
 static uint32_t dist_write_addr;
-static uint8_t  dist_word[32] __attribute__((aligned(32)));
-static uint8_t  dist_meas_active;
-static uint32_t dist_meas_t0;
-static int32_t  dist_enc0[4];
-static float    dist_yaw0;
-static float    dist_yaw_max_run;
-static float    dist_scale_run;
 
 static uint16_t Dist_Checksum(const uint8_t *p)
 {
@@ -5290,31 +4489,6 @@ static uint8_t Flash_EraseSector5(void)
     return (st == HAL_OK) ? 0u : 1u;
 }
 
-static uint8_t Dist_Write(const DistRecord *r)
-{
-    const uint8_t *p = (const uint8_t *)r;
-    uint8_t i;
-
-    if ((dist_write_addr < DIST_SECTOR_ADDR) ||
-        (dist_write_addr >= (DIST_SECTOR_ADDR + 0x20000u)))
-    {
-        return 1u;
-    }
-
-    for (i = 0; i < 32u; i++)
-    {
-        dist_word[i] = p[i];
-    }
-
-    if (Flash_ProgramWord(dist_write_addr, dist_word) != 0u)
-    {
-        return 1u;
-    }
-
-    dist_write_addr += DIST_SLOT_SIZE;
-    return 0u;
-}
-
 /**
  * @brief  上电调用：扫描 Sector5，加载最近 5 条，决定本次是否运行
  */
@@ -5379,113 +4553,6 @@ void DistLog_Boot(void)
     dist_write_addr = free_addr;
     dist_next_seq = max_seq + 1u;
 
-    /* 已有 5 条有效记录 -> 只读模式，不再自动运行 */
-    dist_run_allowed = (dist_total_valid < DIST_KEEP) ? 1u : 0u;
-}
-
-/* 进入前进动作时调用 */
-static void Dist_MeasureStart(void)
-{
-    uint8_t i;
-
-    Encoder_Poll();     /* 先同步一次计数器 */
-
-    for (i = 0; i < 4u; i++)
-    {
-        dist_enc0[i] = enc_total[i];
-    }
-    dist_yaw0 = gyro_yaw_deg;
-    dist_yaw_max_run = 0.0f;
-    dist_meas_t0 = HAL_GetTick();
-    /* 左/右平移用横移标定系数；前进/后退用 1.0 */
-    dist_scale_run = (g_motion[1].vy != 0.0f) ? STRAFE_DIST_SCALE : 1.0f;
-    dist_meas_active = 1u;
-}
-
-/* 前进过程中每 5ms 调用 */
-static void Dist_MeasureUpdate(void)
-{
-    float d;
-
-    if (dist_meas_active == 0u)
-    {
-        return;
-    }
-
-    d = gyro_yaw_deg - dist_yaw0;
-    if (d < 0.0f)
-    {
-        d = -d;
-    }
-    if (d > dist_yaw_max_run)
-    {
-        dist_yaw_max_run = d;
-    }
-}
-
-/* 前进结束时调用：结算、写 Flash、更新 RAM 最近 5 条 */
-static void Dist_MeasureFinish(void)
-{
-    DistRecord r;
-    uint8_t *p = (uint8_t *)&r;
-    uint8_t i;
-    int32_t delta;
-    int32_t total_counts = 0;
-    float sum = 0.0f;
-    float dist;
-
-    if (dist_meas_active == 0u)
-    {
-        return;
-    }
-    dist_meas_active = 0u;
-
-    Encoder_Poll();     /* 再同步一次，拿到最终计数 */
-
-    for (i = 0; i < 32u; i++)
-    {
-        p[i] = 0;
-    }
-
-    r.magic = DIST_MAGIC;
-    r.seq = dist_next_seq;
-
-    for (i = 0; i < 4u; i++)
-    {
-        delta = enc_total[i] - dist_enc0[i];
-        if (delta > 32767)
-        {
-            delta = 32767;
-        }
-        if (delta < -32768)
-        {
-            delta = -32768;
-        }
-        r.enc[i] = (int16_t)delta;
-
-        dist = (delta >= 0) ? (float)delta : (float)(-delta);
-        total_counts += (delta >= 0) ? delta : -delta;
-        sum += dist * DIST_MM_PER_TICK;
-    }
-
-    /* 四轮几乎没有脉冲（车没动/被架起）时不写记录，避免浪费一次名额 */
-    if (total_counts < 100)
-    {
-        return;
-    }
-
-    r.dist_mm = (sum / 4.0f) * dist_scale_run;
-    r.yaw_end = gyro_yaw_deg - dist_yaw0;
-    r.yaw_max = dist_yaw_max_run;
-    r.duration_ms = (uint16_t)(HAL_GetTick() - dist_meas_t0);
-    r.checksum = Dist_Checksum(p);
-
-    if (Dist_Write(&r) == 0u)
-    {
-        Dist_PushRam(&r, dist_write_addr - DIST_SLOT_SIZE);
-        dist_next_seq++;
-        dist_total_valid++;
-    }
 }
 
 #if BMI_USE_BITBANG
@@ -7306,7 +6373,6 @@ int main(void)
     {
         uint32_t seen = 0;
         uint32_t ctrl_tick = 0;
-        uint32_t log_tick = 0;
         uint32_t retry_tick = 0;
         uint32_t ro_tick = 0;
         uint32_t cam_cmd_tick = 0;
@@ -7339,16 +6405,6 @@ int main(void)
                 Track_Task();
                 VisLog_Task(now);
 
-                /* 旧版 50Hz 陀螺仪日志本次不启用（rec_state 始终为 0） */
-                if ((bmi_status == 0u) && (motion_running != 0u) && ((now - log_tick) >= 20u))
-                {
-                    log_tick = now;
-                    GyroLog_Append((uint16_t)motion_total_ms);
-                }
-                if ((motion_done != 0u) && (rec_state == 1u))
-                {
-                    GyroLog_Finish();
-                }
             }
 
             /* ID 没读通就每 500ms 重新初始化一次 */
@@ -7439,25 +6495,4 @@ static void Servo_SetPulse(uint16_t us)
     }
     __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_3, us);
     __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_4, us);   /* PA3 备用输出 */
-}
-
-/* 正转 0.5s -> 停 3s -> 反转 0.5s -> 停 3s，重复 10 次 */
-static void Servo_TestSequence(void)
-{
-    uint32_t i;
-
-    for (i = 0; i < SERVO_CYCLES; i++)
-    {
-        Servo_SetPulse(SERVO_FWD_US);
-        HAL_Delay(SERVO_MOVE_MS);
-        Servo_SetPulse(SERVO_STOP_US);
-        HAL_Delay(SERVO_PAUSE_MS);
-
-        Servo_SetPulse(SERVO_REV_US);
-        HAL_Delay(SERVO_MOVE_MS);
-        Servo_SetPulse(SERVO_STOP_US);
-        HAL_Delay(SERVO_PAUSE_MS);
-    }
-
-    Servo_SetPulse(SERVO_STOP_US);
 }
