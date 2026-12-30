@@ -1,0 +1,371 @@
+========================================================================
+        智能救援小车  当前运行版本备份与重新部署说明
+        备份文件夹：小车代码备份2026_1216_1715
+========================================================================
+
+【0】这份备份是什么
+------------------------------------------------------------------------
+这是小车上实际运行的完整一套代码（含加速切换摄像头改动），可直接用于重新部署。
+
+本版主要功能：
+  - 主控：STM32H743ZIT6（K230 单摄/CSI1 切换 + BMI088 陀螺仪 + 4 路编码器 + SG92R 夹爪）
+  - K230：使用加速版 scene8_k230_detect.py：
+      * 上电初始化 CSI0，加载 /sdcard/calib_csi0.json 和
+        /sdcard/scene8_yolo11n_320.kmodel；
+      * 保留最新的视觉过滤/纠正逻辑（安全区中心像素红蓝纠正、蓝绿中心像素双阈值、
+        空间追踪、蓝绿对角线过滤、蓝色置信度下限恢复、OSD 显示等）；
+      * 收到 H743 的 'S' 命令后采用“快速切换”方式从 CSI0 切到 CSI1：
+          - 只停止旧 sensor；
+          - 保留已经初始化的 Display；
+          - 保留已经加载好的 YOLO/KPU 模型（不重新加载 kmodel）；
+          - 新建 CSI1 Sensor，重新配置显示通道和 AI 通道，绑定显示层并 run()；
+          - 更新 SENSOR_ID/CALIB_PATH，加载 /sdcard/calib_csi1.json；
+       同一时间只运行一路摄像头（先停 CSI0，再开 CSI1）。
+      * 实测切换总耗时约 2.98 秒（原方案约 4.64 秒）：
+          停止旧 sensor 约 1040 ms；
+          新建/启动 CSI1 采集通道约 1941 ms；
+          两次实测 2981 ms、2982 ms。
+  - 串口帧格式（AA55 目标框帧，含摄像头编号 cam）：
+      AA 55 | len(2+5n) | cam | n | [cls xL xH yL yH] × n | xor
+      cam=0 表示 CSI0，cam=1 表示 CSI1；
+      H743 按 cam 选择内嵌的 CSI0 或 CSI1 标定，把检测框底边中点像素换算为地面坐标。
+  - H743 抓取绿色目标完成后（只抓类别 0 的一个绿方块就返回）：
+      1) 抓取完成即进入返回流程，开始前往红区预点 (1500, 700)；
+      2) **在开始前往 (1500, 700) 的同时**就设置 k230_req_csi1=1，主循环立即
+         向 K230 发送 'S'，K230 的摄像头切换与前往预点的行驶、原地转向全过程并行；
+      3) 到达 (1500, 700)（判定距离 50mm）后原地转向到 -90°（车头指向 (1500, 0)），
+         航向容差 4°；
+      4) 转向完成后车停住等待 CSI1 帧：要求收到 cam=1，且出现目标安全区类别
+         NAV_ZONE_CLS，并且该框底边中点地面坐标 gy>0、gy<=2500mm；多个时取 gy 最小
+         （最近）的一个；
+      5) 将 CSI1 检测框底边中点像素按 CSI1 标定换算成车体系地面坐标（X 右正、Y 前正，
+         ground_offset=150mm），再结合当前 nav_x/nav_y/nav_yaw 转换为场地世界坐标
+         (zone_x, zone_y)；
+      6) 取到坐标后不再使用视觉导航，仅靠陀螺仪+编码器推算：
+         保持车头朝向，左右平移使小车 X 对齐 zone_x（横向容差 12mm）；
+      7) 停止平移，保持朝向，以 15% 占空比前进到 zone_y（判定容差 5mm）；
+      8) 到达后再额外以 15% 占空比前进 3000ms；
+      9) 永久停车（track_done=1），停车后执行一次张爪动作。
+      10) 切换期间若 CSI0 已停、尚无 CSI1 新帧，H743 会忽略上一帧残留的蓝色障碍数据，
+          避免用旧帧误触发避让。
+  - 当前工作区配置（随本备份保存）：
+      NAV_RETURN_BLUE = 0，NAV_RETURN_LEFT = 0
+      -> NAV_ZONE_CLS = 7（red_safe_zone_right，红色安全区右区）。
+      即当前任务返回红色安全区右区；如需改回红色左区，把 NAV_RETURN_LEFT 改为 1。
+  - 起步与抓取逻辑保持原版：
+      * 上电静止 4s（陀螺仪零偏标定等）；
+      * 20% 占空比前进 1.5s；
+      * 40% 占空比前进 1.5s，期间若看到任意类别 0 且 gy>10mm 的绿色目标，立即结束
+        起步转视觉导航；
+      * 只抓最近（像素底边最低）的绿色目标；蓝色类别 3 作为障碍物避让/拨开；
+      * 视觉接近基准占空比最低 22%；距离<=100mm 停车开爪保持 500ms；之后 22% 占空比
+        装爪，目标越过开口 20mm（约 gy<=73mm）且爪内只有它时立即闭爪，随后进入返回。
+
+场地与坐标：
+  - 场地 3000mm × 3000mm 正方形
+  - 出发点2 为原点 (0,0)，小车初始坐标 (250,250)，初始航向 45°（朝向场地中心）
+  - +X 指向出发点1，+Y 指向出发点4
+  - 安全区左右按“从场地中心向安全区边看”定义：
+      红区（y=0 边）：左区=类别 6，右区=类别 7；
+      蓝区（y=3000 边）：左区=类别 4，右区=类别 5；
+      红区预点 (1500,700) -> 转向 -90° 朝 (1500,0)；
+      蓝区预点 (1500,2300) -> 转向 +90° 朝 (1500,3000)。
+
+【1】备份文件清单
+------------------------------------------------------------------------
+小车代码备份2026_1216_1715\
+├─ 部署说明.txt                              本文件
+├─ 一_H743固件\
+│   ├─ main_vision_hsi.c                     当前 H743 源码（163940 字节）
+│   │                                       SHA256=4FB240F6ABFD9595E1FC3DA8D32B1199792266480374BB16E5496DAB58DACFDE
+│   ├─ RescueCarDemo_vision_hsi.hex          当前已烧录固件（462595 字节）
+│   │                                       SHA256=30CCE662659FBF6FBE3F05039D55DE53EF3BF777863E43B486DB9F98BB1021FD
+│   └─ 源码工程\                              Keil MDK 完整工程（含源码与编译产物）
+│       ├─ RescueCarDemo.uvprojx             Keil 工程文件
+│       ├─ main.c                            Keil 实际编译源码（与 main_vision_hsi.c 相同）
+│       ├─ startup_stm32h743xx.s / stm32h7xx_it.c / system_stm32h7xx.c 等
+│       ├─ Objects\RescueCarDemo.hex         Keil 编译产物（与上面 hex 相同）
+│       └─ Listings\ / DebugConfig\          链接映射与调试配置
+└─ 二_K230脚本\
+    ├─ main.py                               K230 上电入口（95 字节）
+    │                                       SHA256=A250F92176CD7406BA9EE5713DD1FC3D77D3BBFB4DE2767A2C10984F3956CB9E
+    ├─ scene8_dual_cam_nav.py                单摄启动包装（104 字节）
+    │                                       SHA256=1E1BA47703535712E6C2F3F4F40C46D7870FF0176EDDD083CEF29C0FFD693252
+    ├─ scene8_k230_detect.py                 当前运行的加速版检测/切换脚本（24915 字节）
+    │                                       SHA256=97199CA554FB00F9389DCC0BEFDBD2A3D55DB317FB9893DAAD3A132506AF1638
+    ├─ calib_csi0.json                       CSI0 相机内参与单应性标定（2879 字节）
+    │                                       SHA256=194CD1D4922755540104B7D253601BAE2686547CCBBA23C84B65364A404E77DC
+    ├─ calib_csi1.json                       CSI1 相机内参与单应性标定（2052 字节）
+    │                                       SHA256=D42BBE8AE2143C1361994A24C6FF05E464D8B7492EDD3237DFBE98DD2ED8B7B9
+    └─ scene8_yolo11n_320.kmodel             当前 YOLO11n 320 模型（3078936 字节）
+                                            SHA256=32A45205624009DEC78FD31E0C7317DCF0A0AA89A35EC302EFBE86D83E6BA153
+
+说明：
+  - K230 板端启动链：
+      /sdcard/main.py
+        -> exec('/sdcard/scene8_dual_cam_nav.py')
+        -> exec('/sdcard/scene8_k230_detect.py')
+    实际执行检测、显示、串口上报、CSI0/CSI1 加速切换的是 scene8_k230_detect.py。
+  - 本备份中的 二_K230脚本\scene8_k230_detect.py 是加速版（SHA256 97199CA5...1638），
+    已上传到板端 /sdcard/scene8_k230_detect.py 并校验一致。
+  - 原未加速脚本仍保存在旧备份和本地 tmp/k230/scene8_k230_detect.py，未在本次备份中覆盖；
+    如需回退可重新上传旧版。
+  - 模型文件名必须是 /sdcard/scene8_yolo11n_320.kmodel，不能改名。
+  - 两个标定文件必须是 /sdcard/calib_csi0.json 与 /sdcard/calib_csi1.json，不能改名；
+    返回阶段会切到 CSI1，因此 calib_csi1.json 必须存在。
+  - H743 源码中同时内嵌 CSI0/CSI1 两套标定常量（对应上面两个 json）。
+
+【2】硬件接线与注意事项
+------------------------------------------------------------------------
+1) H743 烧录：ST-Link SWD
+   ST-Link            H743 板
+   SWDIO   ────────   SWDIO
+   SWCLK   ────────   SWCLK
+   GND     ────────   GND
+   3V3     ────────   3V3（电平参考；不要靠 ST-Link 给整车供电）
+
+2) H743 <-> K230 串口（115200 8N1，必须共地）
+   H743 源码配置：USART3，PD8=TX、PD9=RX
+   K230 脚本配置：UART2，GPIO44=TX、GPIO45=RX
+   交叉连接：
+     K230 GPIO44 / UART2_TXD  ->  H743 PD9 / USART3_RX
+     H743 PD8 / USART3_TX     ->  K230 GPIO45 / UART2_RXD
+   帧格式（单摄 AA55 目标框帧，含摄像头编号）：
+     AA 55 | len(2+5n) | cam | n | [cls xL xH yL yH] × n | xor
+     cam：0=CSI0，1=CSI1
+   H743 -> K230 命令：
+     'K'：收到一帧有效坐标的应答（K230 忽略）
+     'S'：请求 K230 切到 CSI1（H743 从抓取完成开始前往 (1500,700) 时就开始发，
+          主循环每 100ms 发送一次，直到阶段 3 取到安全区坐标后停止）
+   本 H743 固件只解析 AA55 目标框帧（新格式）；不能与发 D2 帧的双摄任务脚本混用。
+
+3) 摄像头：同一时间只允许一路摄像头工作：
+   - 上电：K230 打开 CSI0；
+   - 抓取完成、开始前往预点 (1500,700) 时：H743 开始发 'S'，K230 加速切换：
+       先停止 CSI0 sensor，再新建并启动 CSI1 采集通道，保留 Display 和 YOLO 模型；
+   - 返回阶段使用 CSI1 获取安全区坐标，之后不再切回 CSI0；
+   - 两个摄像头不能同时初始化/运行；快速切换代码严格先 stop 旧 sensor 再 run 新 sensor。
+
+4) 上电会动：烧录带 -rst 时 H743 会立即开始程序；上电静止 4s 后会开始前进动作。
+   首次调试建议把车架起来、轮子悬空；烧录或上传 K230 时关闭 CanMV IDE 和串口助手。
+
+【3】H743 重新部署
+------------------------------------------------------------------------
+3.1 直接烧录现成 hex（推荐）
+  工具（本机已安装）：
+    C:\Program Files\STMicroelectronics\STM32Cube\STM32CubeProgrammer\bin\STM32_Programmer_CLI.exe
+
+  PowerShell 命令（把 <hex路径> 换成实际路径）：
+    & "C:\Program Files\STMicroelectronics\STM32Cube\STM32CubeProgrammer\bin\STM32_Programmer_CLI.exe" -c port=SWD mode=UR -w "<hex路径>\RescueCarDemo_vision_hsi.hex" -v -rst
+
+  本次备份文件烧录示例：
+    & "C:\Program Files\STMicroelectronics\STM32Cube\STM32CubeProgrammer\bin\STM32_Programmer_CLI.exe" -c port=SWD mode=UR -w "C:\Users\123456\Desktop\小车代码备份2026_1216_1715\一_H743固件\RescueCarDemo_vision_hsi.hex" -v -rst
+
+  成功标志：
+    Download verified successfully
+    MCU Reset
+    Software reset is performed
+
+  也可用 STM32CubeProgrammer 图形界面：SWD + Under Reset 连接，
+  选 hex，勾选 Verify、Run after programming，点 Start Programming。
+
+3.2 从 Keil 工程重新编译
+  1) 用 Keil MDK 打开：
+       一_H743固件\源码工程\RescueCarDemo.uvprojx
+  2) 按 F8 编译，应显示：
+       0 Error(s), 13 Warning(s)
+     （13 条是历史遗留的 volatile 指针 warning，不影响）
+  3) 编译产物：
+       源码工程\Objects\RescueCarDemo.hex
+     把它复制覆盖为 一_H743固件\RescueCarDemo_vision_hsi.hex 即可烧录。
+  4) 命令行编译（可选）：
+       "C:\Keil_v5\UV4\UV4.exe" -b "C:\Users\123456\Desktop\小车代码备份2026_1216_1715\一_H743固件\源码工程\RescueCarDemo.uvprojx" -j0 -o build.log
+  5) 如果只改了 main_vision_hsi.c，记得同步覆盖 源码工程\main.c 再编译。
+  注意：不要用 build.bat 进行链接（它会漏编译 stm32h7xx_hal_spi.c，
+        导致 HAL_SPI_Init 未定义；直接用 Keil UV4 工程编译即可）。
+
+3.3 返回安全区参数与切换宏
+  打开 一_H743固件\main_vision_hsi.c（或 源码工程\main.c），文件前部 NAV 参数区：
+      #define NAV_RETURN_BLUE        0    // 1=蓝区，0=红区
+      #define NAV_RETURN_LEFT        0    // 1=左区，0=右区（当前=0，红区右区）
+  对应关系：
+      红区左区：BLUE=0, LEFT=1 -> NAV_ZONE_CLS=6 (red_safe_zone_left)
+      红区右区：BLUE=0, LEFT=0 -> NAV_ZONE_CLS=7 (red_safe_zone_right)  ← 当前
+      蓝区左区：BLUE=1, LEFT=1 -> NAV_ZONE_CLS=4 (blue_safe_zone_left)
+      蓝区右区：BLUE=1, LEFT=0 -> NAV_ZONE_CLS=5 (blue_safe_zone_right)
+  其他相关参数：
+      NAV_PRE_X_MM / NAV_PRE_Y_MM       预点坐标（红 1500,700；蓝 1500,2300）
+      NAV_ZONE_HEADING_DEG              转向后车头朝向（红 -90°；蓝 +90°）
+      NAV_FINAL_DUTY                    前进占空比 0.15（15%）
+      NAV_EXTRA_FWD_MS                  到达后额外前进 3000ms
+      NAV_ALIGN_X_TOL_MM                横向对齐容差 12mm
+      NAV_ARRIVE_Y_TOL_MM               到达 Y 判定容差 5mm
+  CSI1 切换请求时机：
+      Track_NavToZone() 中 nav_phase==0 时（抓取完成、刚开始前往预点）就置
+      k230_req_csi1=1；之后前往 (1500,700)、原地转向全过程都并行等待 K230 切换，
+      阶段 3 再取 CSI1 安全区坐标。
+  改完后重新编译并烧录。
+
+3.4 H743 串口协议（K230 相关）
+  - 接收 K230 帧：AA 55 | len | cam | n | 每目标 5 字节(cls + xL xH yL yH) | xor
+  - K230 每帧上报所有检测框底边中点像素坐标（当前摄像头 640x360 像素）；
+    H743 按 cam 选择 CSI0/CSI1 标定并换算成地面坐标：
+      cam=0：CSI0 标定（offset=33mm，valid 0~800mm）
+      cam=1：CSI1 标定（offset=150mm，valid 200~1800mm）
+  - 返回阶段 H743 从 CSI1 帧中查找 NAV_ZONE_CLS 类别，取最近（gy 最小且 >0）的框，
+    用框底边中点坐标算目标安全区世界坐标，然后进入纯里程推算导航。
+    若 CSI1 一直未检测到目标安全区，H743 会保持停车等待并继续发 'S'，不会盲目前进。
+  - 切换期间（k230_cam==0 且 k230_req_csi1!=0）忽略残留蓝色数据，避免误避让。
+
+3.5 烧录后的预期现象
+  - 上电静止 4s（BMI088 零偏标定）
+  - 20% 占空比前进 1.5s，再 40% 占空比前进 1.5s（看到绿色目标会提前结束）
+  - 之后进入视觉抓取；若 800ms 收不到 K230 有效帧会保护性停车
+  - 只抓类别 0（green_cube）；蓝色方块类别 3 作为障碍避让/拨开
+  - 抓到一个绿方块后立即进入返回流程，同时开始切换 CSI1
+  - 当前默认红区右区：(1500,700) -> 转向 -90° 朝 (1500,0)
+    -> CSI1 取红色右区框（类别7）底边中点坐标 -> 左右平移对齐 X
+    -> 15% 前进到区域 Y -> 额外 15% 前进 3s -> 永久停车 -> 张爪一次
+
+【4】K230 重新部署（脚本拷贝，不烧 hex）
+------------------------------------------------------------------------
+4.1 需要放到 K230 /sdcard 的 6 个文件（文件名不能改）
+    main.py
+    scene8_dual_cam_nav.py
+    scene8_k230_detect.py          ← 本备份中是加速版
+    calib_csi0.json
+    calib_csi1.json
+    scene8_yolo11n_320.kmodel
+
+4.2 当前启动链
+    /sdcard/main.py 内容：
+        print('AUTO START scene8_dual_cam_nav.py')
+        exec(open('/sdcard/scene8_dual_cam_nav.py').read())
+    /sdcard/scene8_dual_cam_nav.py 内容：
+        print('AUTO START single-cam scene8_k230_detect.py')
+        exec(open('/sdcard/scene8_k230_detect.py').read())
+    /sdcard/scene8_k230_detect.py 为实际检测/加速切换脚本。
+
+4.3 加速切换实现说明（scene8_k230_detect.py）
+  原方案每次切换：关闭 sensor + Display.deinit + 删 YOLO/KPU/AI2D + gc + sleep200ms；
+                再重新 Sensor + PipeLine.create + YOLO11(...) 重新加载模型 + 等首帧。
+  加速方案 CameraRig.switch_to()：
+      1) self.sensor.stop() 停止旧 CSI0；
+      2) 不 deinit Display、不删除 self.yolo；
+      3) Sensor(id=1) -> reset()；
+      4) 配置通道：
+           chn0：800x480（当前 display size）、YUV420SP（显示）
+           chn2：640x360、RGBP888（AI）
+      5) 新建 osd_img = image.Image(800, 480, image.ARGB8888)；
+      6) sensor.bind_info(...chn=CHN0) + Display.bind_layer(video1)；
+      7) sensor.run()；
+      8) 把新 sensor/osd_img 挂到原 pl 上，等首帧；
+      9) 更新 SENSOR_ID/CALIB_PATH，加载 calib_csi1.json；
+     10) 打印：switch camera(fast): CSI0 -> CSI1
+              fast switch done: CSI1 stop=...ms stream=...ms total=...ms
+  注意：该实现依赖 import `from media.sensor import *`（取 CAM_CHN_ID_0/2、
+  Sensor.YUV420SP/RGBP888 等常量）和保留原 Display 状态，修改时不要删掉。
+
+4.4 实测耗时（本机 K230 板端）
+    原始切换：约 4.64 秒（关闭 CSI0 约 1.29s，打开 CSI1 约 3.35s）
+    加速切换：约 2.98 秒（停止旧 sensor 约 1.04s，新采集通道启动约 1.94s）
+    并且 H743 从前往 (1500,700) 开始就请求切换，切换与行驶/转向并行。
+
+4.5 上传方法
+  1) K230 用 USB 连电脑，先关闭 CanMV IDE / 串口助手，避免 COM 口被占用。
+  2) 用 CanMV IDE 或串口脚本把 6 个文件传到 /sdcard（覆盖同名文件）。
+  3) 断电重启 K230（会自动执行 /sdcard/main.py）。
+  4) 串口 115200 应看到类似日志：
+       AUTO START scene8_dual_cam_nav.py
+       AUTO START single-cam scene8_k230_detect.py
+       opening CSI0 ...
+       [1/3] pipeline ready, CSI0, display [800, 480]
+       [2/3] model ready, [3/3] first frame ok
+       calib: /sdcard/calib_csi0.json ok
+       uart ready: UART2 115200 bps, TX=GPIO44, RX=GPIO45
+       running... press STOP in IDE to quit
+  5) 抓取后返回阶段 I 应看到：
+       switch camera(fast): CSI0 -> CSI1
+       fast switch done: CSI1 stop=...ms stream=...ms total=...ms
+       camera switched to CSI1
+  6) 再复位 H743，两边开始通信。
+
+4.6 K230 上传/运行踩坑记录（重要）
+  - K230 运行脚本时，启动链打开过的文件（main.py、包装脚本、检测脚本）其句柄
+    可能仍被占用：
+      * open(...,'wb') 覆盖被占用文件会报 EPERM；
+      * os.rename / os.remove 被占用文件会报 EBUSY(16)；
+      * 对 main.py 绝对不要用 open(...,'r+')（会卡死串口，只能断电重启）。
+  - 踩坑经验：脚本里 `exec(open(文件).read())` 产生的临时文件句柄要等 GC 才会释放；
+    如果检测脚本是空文件/很快结束，GC 没跑到，句柄就一直占用。
+  - 本机验证可用的安全更新流程（通过 USB REPL）：
+      1) 先把新脚本写到临时文件名，例如 /sdcard/scene8_k230_new.py（新路径
+         不存在旧句柄，可正常 open('wb') 写入并关闭）；
+      2) 校验临时文件大小和 SHA256；
+      3) 进入 raw REPL 执行 import gc; gc.collect() 释放启动链句柄；
+      4) import os; os.remove('/sdcard/scene8_k230_detect.py')
+         再 os.rename('/sdcard/scene8_k230_new.py','/sdcard/scene8_k230_detect.py')；
+      5) 校验目标大小/SHA256，修改期间不要直接 open('wb') 覆盖正在被占用的旧文件；
+      6) Ctrl-D 软复位，查看启动日志。
+    如果操作造成 K230 串口无响应，只能断电重启 K230 恢复。
+  - CanMV IDE 占用串口会导致上传 PermissionError 或无法识别设备：
+    关闭所有 CanMV IDE 进程后重试，必要时拔插 USB。
+  - CanMV IDE 里 FPS 异常（右下角 0~0.3 而画面左上角 24）多为 IDE 连接/
+    自动脚本重叠，关闭 IDE 重开后再连接。
+
+4.7 当前 K230 脚本关键参数（scene8_k230_detect.py 开头）
+    SENSOR_ID = 0                  # 初始摄像头 CSI0
+    RGB888P_SIZE = [640, 360]
+    BLUE_RECOVER_FRAMES = 10       # 连续高置信绿色帧数达到该值后恢复绿色
+    SAFE_ZONE_COLOR_DIFF = 30      # 安全区中心像素 R-B 阈值
+    TARGET_GREEN_DIFF = 35         # 绿色目标中心像素主色差阈值
+    TARGET_BLUE_DIFF = 30          # 蓝色目标中心像素 B-R 阈值
+    BLUE_DIAG_MAX = 285.3          # 蓝色框对角线上限
+    GREEN_DIAG_MAX = 285.3         # 绿色框对角线上限
+    CSI0_GREEN_MIN = 0.88
+    CSI0_OTHER_MIN = 0.92
+    CSI0_BLUE_MIN = 0.35
+    CSI0_BLUE_MAX = 0.97
+    CSI1_TARGET_MIN = 0.84         # CSI1 下目标置信度下限
+    switch 命令字符：'S' = 0x53     # H743 -> K230 请求切换到 CSI1
+
+【5】标定与参数说明
+------------------------------------------------------------------------
+  - H743 内同时写死了 CSI0 和 CSI1 两套像素->地面标定常量：
+      CSI0：ground_offset=33mm，valid 0~800mm，对应 calib_csi0.json；
+      CSI1：ground_offset=150mm，valid 200~1800mm，对应 calib_csi1.json。
+    挪动任意一个摄像头安装位置/角度后必须重新标定，并同时更新 H743 源码中的
+    对应标定常量和 /sdcard 上的 json，否则爪内判定和地面坐标都会偏。
+  - 抓取/避蓝参数都在 H743 源码顶部（TRACK_* / CLAW_* / NAV_* 宏）；
+    改宏后重新编译烧录。
+  - 返回导航对齐/前进靠“陀螺仪航向 + 编码器里程”推算位置，地面打滑、电量、
+    碰撞会累积误差；重新标定轮径/横移系数或保证场地条件一致。
+
+【6】常见问题（重新部署时）
+------------------------------------------------------------------------
+1) “No ST-Link detected”：
+   检查 ST-Link USB、SWD 接线和整车供电；关掉 CanMV IDE 占用的串口。
+2) 烧录偶发“failed to erase memory”：
+   直接重跑烧录命令；仍失败可用 -c port=SWD freq=1800 降低 SWD 频率。
+3) 烧完不动、K230 无日志：
+   检查 K230 是否正常运行单摄脚本、UART2 GPIO44/45 与 H743 PD9/PD8 是否
+   交叉接对、是否共地、波特率是否 115200。
+4) 小车方向/横移不对：
+   确认电机索引与符号（见源码 MOTOR_SIGN_*），先架空确认四轮方向。
+5) 返回阶段停在原地不走：
+   检查 K230 是否收到 'S' 并成功切到 CSI1；检查串口是否有
+   switch camera(fast): CSI0 -> CSI1、fast switch done: ...、calib_csi1 ok；
+   检查 CSI1 能否看到目标安全区（当前默认类别 7）。
+6) 轨迹偏差大：
+   位置靠陀螺仪+编码器推算，地面打滑、电量、碰撞会累积误差；
+   重新标定轮径/横移系数或保证场地条件一致。
+7) K230 卡死/无画面：
+   先确认是否 CanMV IDE 占用 COM 口或与自动脚本冲突；关闭 IDE 进程，
+   串口发 Ctrl-C 暂停并 Ctrl-D 软复位；若串口无响应再断电重启。
+   切勿对运行中的 main.py 使用 open(...,'r+')。
+8) 若加速切换后显示/图像异常：
+   可从旧备份或本地 tmp/k230/scene8_k230_detect.py 重新上传未加速版回退。
+
+========================================================================
+                              文档结束
+========================================================================
