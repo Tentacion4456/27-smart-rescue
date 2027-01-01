@@ -130,7 +130,7 @@ static uint8_t Track_IsIsolated(uint8_t idx, uint8_t n);
 #define GYRO_CAL_MS          2000u      /* 上电静止前 2s 标定零偏 */
 #define CTRL_PERIOD_MS       5u         /* 闭环控制周期 5ms */
 
-#define GYRO_YAW_SCALE       1.0f       /* 陀螺比例系数：实车转360°后按显示值修正 */
+#define GYRO_YAW_SCALE       1.0814f    /* 陀螺比例系数：实测 4×90° 读 332.90°，360/332.90 */
 /* 静止零偏在线跟踪（ZUPT）：编码器连续静止且角速度很小时冻结航向积分 */
 #define GYRO_ZUPT_STILL_MS   120u
 #define GYRO_ZUPT_STILL_TICKS 2
@@ -5838,6 +5838,8 @@ static void RecoverLog_Task(uint32_t now)
     }
 }
 
+
+/*主函数在这里!*/
 int main(void)
 {
     HAL_Init();
@@ -5851,7 +5853,6 @@ int main(void)
     Motor_Set(1, 0.0f);
     Motor_Set(2, 0.0f);
     Motor_Set(3, 0.0f);
-
     /* 上电先给停转脉宽，避免上电瞬间乱动 */
     Servo_SetPulse(SERVO_STOP_US);
 
