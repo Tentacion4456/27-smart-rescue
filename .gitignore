@@ -34,3 +34,6 @@ __pycache__/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# ---------- Keil 调试器运行期文件（Event Recorder 自动生成，不入库）----------
+*.scvd
