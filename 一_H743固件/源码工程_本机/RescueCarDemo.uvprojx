@@ -113,10 +113,10 @@
           <SimDllArguments> -REMAP -MPU</SimDllArguments>
           <SimDlgDll>DCM.DLL</SimDlgDll>
           <SimDlgDllArguments>-pCM7</SimDlgDllArguments>
-          <TargetDllName>STLink\ST-LINKIII-KEIL_SWO.dll</TargetDllName>
+          <TargetDllName>SARMCM3.DLL</TargetDllName>
           <TargetDllArguments></TargetDllArguments>
-          <TargetDlgDll>STLink\ST-LINKIII-KEIL_SWO.dll</TargetDlgDll>
-          <TargetDlgDllArguments></TargetDlgDllArguments>
+          <TargetDlgDll>TCM.DLL</TargetDlgDll>
+          <TargetDlgDllArguments>-pCM7</TargetDlgDllArguments>
         </DllOption>
         <DebugOption>
           <OPTHX>
@@ -495,7 +495,8 @@
               <FilePath>.\Driver\flash.h</FilePath>
             </File>
           </Files>
-        </Group>        <Group>
+        </Group>
+        <Group>
           <GroupName>Startup</GroupName>
           <Files>
             <File>
